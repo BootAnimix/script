@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [4.0.1] - 2026-12-16
 
 ### Added
 - **TUI:** Ctrl+Z, Ctrl+Y, and Ctrl+S for undo, redo, and save.

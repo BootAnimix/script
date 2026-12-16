@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "bootanimix-core"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "image",
  "serde",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "bootanimix-gui"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "bootanimix-core",
  "serde",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "bootanimix-studio"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "bootanimix-core",
  "bootanimix-gui",

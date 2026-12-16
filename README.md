@@ -30,8 +30,7 @@ The apps are not signed with a paid developer certificate, so your system asks b
 - **Windows:** if SmartScreen appears, choose *More info*, then *Run anyway*.
 - **macOS:** try to open the app once, then go to *System Settings → Privacy & Security* and choose *Open Anyway*.
 
-> [!IMPORTANT]
-> **The Linux files of 4.0.0 need glibc 2.43**, which comes with Ubuntu 26.04. They do not start on older systems (`ldd --version` shows yours). Until the next release, [build from source](#building-from-source) or use [3.5.1](https://github.com/BootAnimix/script/releases/tag/v3.5.1) there.
+On **Linux**, the files need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Make the AppImage executable before you start it.
 
 ## First steps
 
