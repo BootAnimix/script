@@ -16,6 +16,10 @@ name: Release
 # The Tauri app lives in its own Cargo workspace (`apps/gui/src-tauri`) so the
 # webview runtime toolchains never leak into the CLI/TUI builds. It cannot be
 # cross-compiled, so each OS builds on its own runner.
+#
+# Linux builds are pinned to an old Ubuntu on purpose. A binary needs at least
+# the glibc it was linked against, so building on `ubuntu-latest` shuts out
+# everyone on an older system. 4.0.0 shipped that way and needed glibc 2.43.
 
 on:
   push:
@@ -24,6 +28,10 @@ on:
 
 permissions:
   contents: write
+
+env:
+  # Newest glibc that Linux downloads may need (Ubuntu 22.04, Debian 12).
+  MAX_GLIBC: "2.35"
 
 concurrency:
   group: release-${{ github.ref }}
@@ -54,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
           - os: windows-latest
@@ -83,6 +91,12 @@ jobs:
           "./${bin_dir}/bootanimix${ext}" --version
           "./${bin_dir}/bootanimix-tui${ext}" --help
           "./${bin_dir}/bootanimix${ext}" doctor
+      - name: Check that the binaries run on older Linux systems
+        if: runner.os == 'Linux'
+        run: |
+          bash .github/scripts/check-glibc.sh "${MAX_GLIBC}" \
+            target/${{ matrix.target }}/release/bootanimix \
+            target/${{ matrix.target }}/release/bootanimix-tui
       - name: Stage release directory
         shell: bash
         run: |
@@ -144,7 +158,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             bundles: app,dmg
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundles: deb,rpm,appimage
     steps:
@@ -187,6 +201,12 @@ jobs:
       - name: Build the desktop app
         working-directory: apps/gui
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Check that the app runs on older Linux systems
+        if: runner.os == 'Linux'
+        run: |
+          bash .github/scripts/check-glibc.sh "${MAX_GLIBC}" \
+            apps/gui/src-tauri/target/${{ matrix.target }}/release/bootanimix-studio
 
       - name: Collect installers
         shell: bash

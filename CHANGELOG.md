@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- The Linux downloads start on older systems again (glibc 2.35, such as Ubuntu 22.04 and Debian 12). The 4.0.0 files need glibc 2.43.
+
 ## [4.0.0] - 2026-12-16
 
 The Studio was rebuilt around real previews and a guided tour, and the whole suite was checked against AOSP's `BootAnimation.cpp`.

@@ -91,6 +91,8 @@ Plain words, sentence case, no jargon where a description works: "Until boot fin
 
 ## Releases
 
-The version is in three files that must agree: `Cargo.toml`, `apps/gui/src-tauri/Cargo.toml`, and `apps/gui/package.json` (then refresh the lockfiles). Nothing else hard-codes it. Update `CHANGELOG.md`, then push a `v*` tag. The release workflow refuses a tag that does not match.
+The version is in three files that must agree: `Cargo.toml`, `apps/gui/src-tauri/Cargo.toml`, and `apps/gui/package.json` (then refresh the lockfiles). Nothing else hard-codes it. Update `CHANGELOG.md`, then push a `v*` tag. The release workflow refuses a tag that does not match. Running it by hand on a branch (`gh workflow run release.yml --ref <branch>`, no slash in the name) builds everything without publishing.
+
+Linux builds are pinned to an old Ubuntu, and `check-glibc.sh` fails the build if a binary needs a newer glibc than `MAX_GLIBC`. Do not switch them to `ubuntu-latest`.
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org), for example `fix(core): keep the last frame of a trimmed part`.

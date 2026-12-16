@@ -12,7 +12,26 @@ Three tools share one Rust library, so they always agree:
 | **`bootanimix`** | Scripts, CI, and quick checks; `--json` on every command | `bootanimix --help` |
 | **`bootanimix-tui`** | Editing in a terminal, also over SSH | `bootanimix-tui [PROJECT]` |
 
-Download them from the [releases page](https://github.com/BootAnimix/script/releases). Everything runs locally, and nothing is uploaded.
+Everything runs locally, and nothing is uploaded.
+
+## Download
+
+Pick your file from the [latest release](https://github.com/BootAnimix/script/releases/latest):
+
+| | BootAnimix Studio | Command line and terminal editor |
+| :--- | :--- | :--- |
+| **Windows** | `…_x64-setup.exe` (or the `.msi`) | `bootanimix-…-x86_64-pc-windows-msvc.zip` |
+| **macOS, Apple silicon** | `…_aarch64.dmg` | `bootanimix-…-aarch64-apple-darwin.tar.gz` |
+| **macOS, Intel** | `…_x64.dmg` | `bootanimix-…-x86_64-apple-darwin.tar.gz` |
+| **Linux, x86-64** | `…_amd64.AppImage`, `.deb`, or `.rpm` | `bootanimix-…-x86_64-unknown-linux-gnu.tar.gz` |
+
+The apps are not signed with a paid developer certificate, so your system asks before it opens them the first time:
+
+- **Windows:** if SmartScreen appears, choose *More info*, then *Run anyway*.
+- **macOS:** try to open the app once, then go to *System Settings → Privacy & Security* and choose *Open Anyway*.
+
+> [!IMPORTANT]
+> **The Linux files of 4.0.0 need glibc 2.43**, which comes with Ubuntu 26.04. They do not start on older systems (`ldd --version` shows yours). Until the next release, [build from source](#building-from-source) or use [3.5.1](https://github.com/BootAnimix/script/releases/tag/v3.5.1) there.
 
 ## First steps
 
@@ -43,7 +62,6 @@ The [user guide](docs/user-guide.md) covers the rest, including what to do when 
 - Samsung phones use a different format (`.qmg`) and ignore `bootanimation.zip`.
 - Manufacturers change Android's boot animation player. A validated file follows the documented format, but only the phone itself proves that it plays. See [compatibility notes](docs/compatibility.md).
 - Importing videos and exporting previews as video need [FFmpeg](https://ffmpeg.org) on your `PATH`. Nothing else does.
-- The macOS app is not notarized (right-click it, then choose *Open*), and the Windows installers are unsigned (SmartScreen will ask).
 
 ## Building from source
 
