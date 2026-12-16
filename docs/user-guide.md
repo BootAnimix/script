@@ -29,7 +29,7 @@ Press <kbd>Space</kbd> to play. Loops are shown twice, then boot "finishes" at t
 - Drag parts and frames to reorder them. Shift-click and Ctrl-click select several frames.
 - *Play there and back*, in the menu above the frames, adds the frames in reverse so that a clip loops without a jump.
 - The right side has settings for the selected part, the whole animation, and *Checks*, which lists problems and often fixes them with one click.
-- Everything can be undone. Press <kbd>?</kbd> for all shortcuts.
+- Everything can be undone with <kbd>Ctrl</kbd>+<kbd>Z</kbd> and redone with <kbd>Ctrl</kbd>+<kbd>Y</kbd>. Press <kbd>?</kbd> for all shortcuts.
 
 ### Export
 

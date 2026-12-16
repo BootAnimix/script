@@ -362,6 +362,10 @@ impl TuiApp {
 
         if let Some(confirmation) = self.confirmation.take() {
             match key.code {
+                // Ctrl+Y is redo, not a yes.
+                KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.confirmation = Some(confirmation)
+                }
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     self.execute(confirmation.command, true)
                 }
@@ -375,6 +379,20 @@ impl TuiApp {
         if self.command_mode {
             self.handle_command_key(key);
             return;
+        }
+
+        // Caps Lock changes the letter, so only Shift tells undo from redo.
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char(c) if key.modifiers - KeyModifiers::SHIFT == KeyModifiers::CONTROL => {
+                match c.to_ascii_lowercase() {
+                    'z' if !shift => return self.execute_line("undo"),
+                    'z' | 'y' => return self.execute_line("redo"),
+                    's' => return self.execute_line("save"),
+                    _ => {}
+                }
+            }
+            _ => {}
         }
 
         let tabs = WorkspaceTab::ALL.len();
@@ -744,7 +762,10 @@ impl TuiApp {
         if changed {
             let label = session.undo_label().unwrap_or_default().to_string();
             self.after_edit();
-            self.say(StatusKind::Success, format!("{label}. Press u to undo."));
+            self.say(
+                StatusKind::Success,
+                format!("{label}. Press Ctrl+Z to undo."),
+            );
         } else {
             self.say(StatusKind::Info, "Nothing changed.");
         }
@@ -841,6 +862,10 @@ mod tests {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
+    fn ctrl(app: &mut TuiApp, c: char) {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
     fn command(app: &mut TuiApp, line: &str) {
         press(app, KeyCode::Char(':'));
         line.chars().for_each(|c| press(app, KeyCode::Char(c)));
@@ -896,8 +921,29 @@ mod tests {
         let part = &app.manifest().unwrap().descriptor.parts[1];
         assert!(part.background_color.is_none());
 
+        let has_background = |app: &TuiApp| {
+            app.manifest().unwrap().descriptor.parts[1]
+                .background_color
+                .is_some()
+        };
+        ctrl(&mut app, 'y');
+        assert!(has_background(&app));
+        ctrl(&mut app, 'z');
+        assert!(!has_background(&app));
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(has_background(&app));
+        ctrl(&mut app, 'z');
+
         press(&mut app, KeyCode::Char('q'));
         assert!(!app.should_quit && app.confirmation.is_some());
+        ctrl(&mut app, 'y');
+        assert!(
+            !app.should_quit && app.confirmation.is_some(),
+            "Ctrl+Y is not a yes"
+        );
         press(&mut app, KeyCode::Char('n'));
         press(&mut app, KeyCode::Char('s'));
         assert!(!app.is_dirty());

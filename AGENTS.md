@@ -78,6 +78,7 @@ Checked against AOSP `BootAnimation.cpp`, which wins over its `FORMAT.md`:
 - Tour steps are in `src/lib/tour.svelte.ts` and find their target by `data-tour`. If you move or remove a panel, update its step.
 - Keep the interface neutral, so that frames keep their true colours. Colours and shared controls are in `src/app.css`. Use them instead of new ones.
 - Everything works with the keyboard and has an accessible name. New shortcuts also go into `HelpDialog.svelte`.
+- Ctrl+Z belongs to the project unless text is being typed that is not stored yet. `src/lib/typing.ts` decides. Never let the browser's own undo run otherwise: it changes fields without telling the project.
 
 ## Writing for users
 

@@ -20,6 +20,7 @@
   import { player } from './lib/player.svelte';
   import { studio } from './lib/studio.svelte';
   import { tour } from './lib/tour.svelte';
+  import { focusMoves, typingEnds, typingStarts, undoesTyping } from './lib/typing';
 
   const desktop = isTauri();
   let dropping = $state<string[] | null>(null);
@@ -72,15 +73,24 @@
     if (desktop) void getCurrentWindow().setTitle(title);
   });
 
+  function stepHistory(redo: boolean) {
+    typingEnds();
+    void (redo ? studio.redo() : studio.undo());
+  }
+
   function onkeydown(event: KeyboardEvent) {
     if (!desktop || studio.dialog || studio.busy) return;
     const target = event.target as HTMLElement;
     const typing = target.matches('input:not([type="radio"], [type="checkbox"]), select');
     const command = event.ctrlKey || event.metaKey;
-    const key = event.key.toLowerCase();
+    // Layouts such as Cyrillic type other letters, so go by the key's position there.
+    const latin = event.key.charCodeAt(0) < 128;
+    const key = (latin ? event.key : event.code.replace('Key', '')).toLowerCase();
 
     if (command) {
-      if (typing && 'zya'.includes(key)) return;
+      if (typing && key === 'a') return;
+      const redo = key === 'y' || (key === 'z' && event.shiftKey);
+      if ((redo || key === 'z') && undoesTyping(target, redo)) return;
       const action = {
         o: () => studio.openProject(),
         i: () => (studio.dialog = { type: 'import', source: null }),
@@ -89,8 +99,8 @@
           void studio.save();
         },
         e: () => studio.isOpen && (studio.dialog = { type: 'export' }),
-        z: () => (event.shiftKey ? studio.redo() : studio.undo()),
-        y: () => studio.redo(),
+        z: () => stepHistory(redo),
+        y: () => stepHistory(redo),
       }[key];
       if (!action) return;
       event.preventDefault();
@@ -115,7 +125,12 @@
   }
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window
+  {onkeydown}
+  onbeforeinput={typingStarts}
+  onchange={typingEnds}
+  onfocusin={focusMoves}
+/>
 
 {#if !desktop}
   <main class="browser">

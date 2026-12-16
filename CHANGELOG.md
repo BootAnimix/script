@@ -2,7 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- **TUI:** Ctrl+Z, Ctrl+Y, and Ctrl+S for undo, redo, and save.
+
 ### Fixed
+- **Studio:** Ctrl+Z and Ctrl+Y work while a setting has focus. They were ignored there, or changed the number on screen but not the project.
+- **Studio:** keyboard shortcuts work with non-Latin keyboard layouts.
 - The Linux downloads start on older systems again (glibc 2.35, such as Ubuntu 22.04 and Debian 12). The 4.0.0 files need glibc 2.43.
 
 ## [4.0.0] - 2026-12-16

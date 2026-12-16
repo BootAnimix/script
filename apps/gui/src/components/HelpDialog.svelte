@@ -41,7 +41,7 @@
         [['Ctrl', 'S'], 'Save'],
         [['Ctrl', 'E'], 'Export'],
         [['Ctrl', 'Z'], 'Undo'],
-        [['Ctrl', 'Shift', 'Z'], 'Redo'],
+        [['Ctrl', 'Y'], 'Redo'],
       ],
     ],
   ];

@@ -78,7 +78,7 @@
         class="btn quiet icon"
         disabled={!redo}
         aria-label={redo ? `Redo: ${redo}` : 'Redo'}
-        title={redo ? `Redo: ${redo} (Ctrl+Shift+Z)` : 'Nothing to redo'}
+        title={redo ? `Redo: ${redo} (Ctrl+Y)` : 'Nothing to redo'}
         onclick={studio.redo}><Redo size={16} /></button
       >
     </div>

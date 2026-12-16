@@ -153,6 +153,60 @@ try {
   await see('Ready to export');
   step('edit, check, undo');
 
+  // Focus stays in a field after changing it. Undo has to work from there.
+  const press = async (key, modifiers = 0) => {
+    const code = /^[a-z]$/.test(key) ? `Key${key.toUpperCase()}` : key;
+    const windowsVirtualKeyCode = { Tab: 9, Backspace: 8 }[key] ?? key.toUpperCase().charCodeAt(0);
+    const event = { key, code, modifiers, windowsVirtualKeyCode };
+    const text = modifiers || key.length > 1 ? {} : { text: key };
+    await send('Input.dispatchKeyEvent', { type: text.text ? 'keyDown' : 'rawKeyDown', ...event, ...text });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+    await sleep(150);
+  };
+  const [CTRL, CTRL_SHIFT] = [2, 10];
+  const field = (label) => `[...document.querySelectorAll('label')]
+    .find((e) => e.innerText.trim() === ${JSON.stringify(label)}).control`;
+  /** The field, and the project behind it: after an undo there is something to redo. */
+  const shows = async (label, value, next) => {
+    const button = next === 'redo' ? 'Redo: ' : 'Undo: ';
+    await until(`${label} to be ${value}`, () => evaluate(`${field(label)}.value === '${value}'`), 5000);
+    await until(`"${button}"`, () => evaluate(`!!document.querySelector('[aria-label^="${button}"]')`), 5000);
+  };
+
+  await click('Animation');
+  const fps = await evaluate(`${field('Speed')}.value`);
+  await evaluate(`${field('Speed')}.select()`);
+  for (const key of ['2', '4']) await press(key);
+  await press('z', CTRL);
+  assert.notEqual(await evaluate(`${field('Speed')}.value`), '24', 'undo typing');
+  await press('y', CTRL);
+  await until('the typing to return', () => evaluate(`${field('Speed')}.value === '24'`), 5000);
+  await press('Tab'); // Stores 24. Focus moves on to the next control.
+  await shows('Speed', '24', 'undo');
+  await evaluate(`${field('Width')}.focus()`);
+  for (const [redo, modifiers] of [['y', CTRL], ['z', CTRL_SHIFT]]) {
+    await press('z', CTRL);
+    await shows('Speed', fps, 'redo');
+    await press(redo, modifiers);
+    await shows('Speed', '24', 'undo');
+  }
+  await press('z', CTRL);
+  await shows('Speed', fps, 'redo');
+
+  await click('Part');
+  const repeat = await evaluate(`${field('Repeat')}.value`);
+  const other = repeat === 'finite' ? 'infinite' : 'finite';
+  await evaluate(`(() => { const s = ${field('Repeat')}; s.focus(); s.value = '${other}';
+    s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await shows('Repeat', other, 'undo');
+  await press('z', CTRL);
+  await shows('Repeat', repeat, 'redo');
+  await press('y', CTRL);
+  await shows('Repeat', other, 'undo');
+  await press('z', CTRL);
+  await shows('Repeat', repeat, 'redo');
+  step('undo and redo from inside a field');
+
   for (const kind of ['Magisk module', 'bootanimation.zip']) {
     await click('Export');
     await click(kind, `document.querySelector('dialog')`);
