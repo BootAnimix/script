@@ -1,10 +1,14 @@
 use crate::error::CoreError;
 use crate::frames::FrameFormat;
 use crate::model::{AnimationDescriptor, RgbColor, TrimRect};
+use crate::util::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// File name of the manifest inside every project directory.
+pub const MANIFEST_FILE_NAME: &str = "project.bootanimix.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,21 +104,70 @@ impl ProjectManifest {
             }
         }
 
-        let manifest: Self =
+        let mut manifest: Self =
             serde_json::from_value(raw_val).map_err(|e| CoreError::Manifest(e.to_string()))?;
         manifest.validate_schema_and_paths()?;
+        manifest.normalize_parts();
         Ok(manifest)
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
         let json = self.to_json_pretty()?;
-        std::fs::write(path, json)?;
-        Ok(())
+        atomic_write(path, json.as_bytes())
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
-        let text = std::fs::read_to_string(path)?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| CoreError::Manifest(format!("cannot read '{}': {e}", path.display())))?;
         Self::from_json_str(&text)
+    }
+
+    /// Load a project from its directory or from the manifest file itself.
+    /// Returns the manifest and the directory its asset paths are relative to.
+    pub fn load_project(path: &Path) -> Result<(Self, PathBuf), CoreError> {
+        if path.is_dir() {
+            let file = path.join(MANIFEST_FILE_NAME);
+            if !file.is_file() {
+                return Err(CoreError::Manifest(format!(
+                    "'{}' is not a BootAnimix project (no {MANIFEST_FILE_NAME} inside)",
+                    path.display()
+                )));
+            }
+            Ok((Self::load_from_file(&file)?, path.to_path_buf()))
+        } else {
+            Ok((
+                Self::load_from_file(path)?,
+                crate::util::parent_dir_of(path),
+            ))
+        }
+    }
+
+    /// Frames and audio for a declared part.
+    ///
+    /// `descriptor.parts` and `parts` are *not* index-aligned: `$SYSTEM` has no
+    /// assets, and two declarations may play the same directory. Always look
+    /// assets up by name.
+    pub fn part(&self, name: &str) -> Option<&ProjectPart> {
+        self.parts.iter().find(|p| p.name == name)
+    }
+
+    pub fn part_mut(&mut self, name: &str) -> Option<&mut ProjectPart> {
+        self.parts.iter_mut().find(|p| p.name == name)
+    }
+
+    /// Guarantee exactly one `ProjectPart` per declared directory name.
+    pub fn normalize_parts(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.parts.retain(|p| seen.insert(p.name.clone()));
+        for decl in self.descriptor.parts.iter().filter(|p| !p.is_system()) {
+            if seen.insert(decl.path.clone()) {
+                self.parts.push(ProjectPart {
+                    name: decl.path.clone(),
+                    frames: Vec::new(),
+                    audio_relative_path: None,
+                });
+            }
+        }
     }
 
     pub fn validate_schema_and_paths(&self) -> Result<(), CoreError> {

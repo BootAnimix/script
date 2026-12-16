@@ -1,124 +1,67 @@
-# BootAnimix 3.5.1
+# BootAnimix
 
-**BootAnimix 3.5.1** is a local-first, cross-platform Android boot-animation inspection, validation, editing, preview, and packaging suite built around a shared Rust core (`bootanimix-core`) with three first-class interfaces:
+Make Android boot animations on your computer: import frames, a video, or an existing `bootanimation.zip`, see exactly how a phone will play it, and export a file that has been checked before you flash it.
 
-1. **CLI (`bootanimix`)** — Automation-friendly static-argument command-line interface with human and `--json` output.
-2. **TUI (`bootanimix-tui`)** — Persistent interactive terminal workspace powered by Ratatui.
-3. **GUI (`apps/gui`)** — Visual desktop studio built with Tauri 2, Svelte 5, TypeScript, and IBM's [Carbon Design System](https://carbondesignsystem.com/) featuring an asset browser, playback preview canvas, filmstrip timeline, properties inspector, interactive diagnostics, undo/redo history, and Magisk module export. Typography is IBM Plex, bundled locally so the desktop app never fetches fonts at runtime.
+![BootAnimix Studio with the sample project open: parts on the left, the phone preview in the middle, settings on the right](docs/images/studio.png)
 
-![BootAnimix Studio showing the parts browser, live device preview, properties inspector, and filmstrip timeline](docs/images/studio.png)
+Three tools share one Rust library, so they always agree:
 
-*BootAnimix Studio with a three-part project open: parts browser, geometry-and-timing preview, properties inspector, filmstrip timeline, and inline validation diagnostics.*
+| | For | Start it with |
+| :--- | :--- | :--- |
+| **BootAnimix Studio** | Visual editing on Windows, macOS, and Linux | the installed app |
+| **`bootanimix`** | Scripts, CI, and quick checks; `--json` on every command | `bootanimix --help` |
+| **`bootanimix-tui`** | Editing in a terminal, also over SSH | `bootanimix-tui [PROJECT]` |
 
-The studio launches with an empty session. Open a project folder created with `bootanimix import` (or any directory containing `project.bootanimix.json`) to load its parts and frames; nothing is generated or bundled for you.
+Download them from the [releases page](https://github.com/BootAnimix/script/releases). Everything runs locally, and nothing is uploaded.
 
----
+## First steps
 
-## Core Engineering Guarantees
+**In the Studio**, choose *Take the two-minute tour*. It opens a sample animation and walks through the preview, the timeline, editing, and exporting. You can also drop a folder of images, a video, or a ZIP onto the window.
 
-- **Mandatory `ZIP_STORED` (`0`) Verification:** Every generated `bootanimation.zip` (and the inner archive inside exported Magisk modules) is written using `ZIP_STORED` (method `0`), then reopened and inspected to verify that no compressed entries exist before committing transactionally.
-- **Non-Destructive Asset Handling:** Source images and existing valid output archives are never silently deleted, overwritten on failure, resized, or converted to JPEG behind your back.
-- **Specification-Backed `desc.txt` & `trim.txt` Support:** Handles `p`, `c`, `f` (fade-out), `$SYSTEM`, `dynamic_colors`, `#RRGGBB` backgrounds, watch `CLOCK1`/`CLOCK2` coordinates, and `trim.txt` (`WxH+X+Y`) bounding boxes per [AOSP `FORMAT.md`](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md).
-
----
-
-## Supported Platforms & Prerequisites
-
-- **Operating Systems:** Windows, Linux, and macOS.
-- **Rust Toolchain:** `rustc` / `cargo` (1.80+ recommended).
-- **Node.js:** v20+ / npm (for building the Svelte 5 GUI frontend).
-- **FFmpeg (Optional):** Used only for video import (`import <video.mp4>`) and MP4 preview export (`preview --output <out.mp4>`). Core ZIP inspection, validation, frame-sequence import, editing, and packaging do **not** require FFmpeg.
-
----
-
-## Quick Start & Development Setup
+**On the command line:**
 
 ```bash
-# Build and run all Rust unit, integration, and property tests
-cargo test --workspace
+bootanimix sample ./my-first-animation                      # something to play with
+bootanimix import ./frames --output ./my_project --fps 30   # or a video, a zip, a Magisk module
+bootanimix validate ./my_project
+bootanimix build ./my_project --output bootanimation.zip
+bootanimix export magisk ./my_project --output module.zip
+```
 
-# Run the CLI doctor check
+The [user guide](docs/user-guide.md) covers the rest, including what to do when an animation does not show up on the phone.
+
+## What you can rely on
+
+- **Archives that Android can read.** Android only plays uncompressed (`ZIP_STORED`) entries. Every archive is written to a temporary file, reopened, and validated. Only then does it replace an earlier one.
+- **Your files stay yours.** Frames are copied into the project and never modified. Resizing, format conversion, and cropping happen during export, and only if you ask.
+- **A faithful preview.** Loops, holds, fades, trimmed frames, and the moment boot finishes follow the logic of AOSP's `BootAnimation.cpp`. What the preview cannot show is listed under *Checks*.
+- **The documented format.** Part types `p`, `c`, and `f`, `$SYSTEM`, backgrounds, clocks, `dynamic_colors`, progress, `trim.txt`, and `audio.wav`. See the [support matrix](docs/format-support.md).
+
+## Limits
+
+- Installing a boot animation needs a rooted phone or a custom ROM.
+- Samsung phones use a different format (`.qmg`) and ignore `bootanimation.zip`.
+- Manufacturers change Android's boot animation player. A validated file follows the documented format, but only the phone itself proves that it plays. See [compatibility notes](docs/compatibility.md).
+- Importing videos and exporting previews as video need [FFmpeg](https://ffmpeg.org) on your `PATH`. Nothing else does.
+- The macOS app is not notarized (right-click it, then choose *Open*), and the Windows installers are unsigned (SmartScreen will ask).
+
+## Building from source
+
+You need a current stable Rust toolchain. The Studio also needs Node.js 20 or newer and, on Linux, the [Tauri system packages](https://tauri.app/start/prerequisites/).
+
+```bash
+cargo test --workspace                 # library, CLI, TUI, and Studio backend
 cargo run -p bootanimix-cli -- doctor
+cargo run -p bootanimix-tui
 
-# Launch the persistent Ratatui TUI workspace
-cargo run -p bootanimix-tui -- ./path/to/project
-
-# Type-check and build the Svelte + TypeScript GUI studio
 cd apps/gui
 npm install
-npm run check
-npm run build
-
-# Run the Tauri desktop studio in development (hot-reloading webview)
-npm run tauri dev
-
-# Build native desktop installers (NSIS/MSI, .app/.dmg, .deb/.rpm/AppImage)
-npm run tauri build
+npm run tauri dev                      # run the Studio
+npm run tauri build                    # build installers
 ```
 
-> The Tauri app is a **separate Cargo workspace** (`apps/gui/src-tauri`) so the
-> platform webview toolchains (webkit2gtk on Linux) never leak into the
-> CLI/TUI builds. `cargo test --workspace` in the repo root therefore needs no
-> browser engine. The shared editing logic lives in `crates/gui`, which is
-> part of the main workspace and is covered by the normal test suite.
-
----
-
-## Releases
-
-Pushing a version tag (`git tag v3.5.1 && git push origin v3.5.1`) triggers [.github/workflows/release.yml](.github/workflows/release.yml), which runs the test suite and publishes two product lines to the same GitHub Release:
-
-- **`bootanimix` (CLI) and `bootanimix-tui` (TUI)** — smoke-tested binaries for Linux (x86_64), Windows (x86_64), and macOS (Apple Silicon + Intel), packaged as `tar.gz`/`zip` with SHA-256 checksums.
-- **BootAnimix Studio (Tauri 2 desktop app)** — native installers built on per-OS runners: NSIS `.exe` + `.msi` on Windows, `.app` + `.dmg` on macOS (Apple Silicon and Intel), and `.deb` + `.rpm` + `.AppImage` on Linux.
-
-macOS bundles are **ad-hoc signed** (`signingIdentity: "-"`) so Gatekeeper does not flag Apple Silicon downloads as damaged. They are not notarized, so the first launch requires right-click → Open. Windows installers are unsigned and will show a SmartScreen prompt.
-
----
-
-## CLI Usage Examples
-
-```bash
-# Inspect an existing bootanimation.zip without modifying it
-bootanimix inspect bootanimation.zip
-
-# Validate an archive or project directory (emit machine-readable JSON with --json)
-bootanimix validate bootanimation.zip
-bootanimix --json validate ./my_project
-
-# Import a numbered PNG/JPG frame folder or video into a BootAnimix project
-bootanimix import ./frames_dir --output ./my_project --fps 60
-bootanimix import ./intro.mp4 --output ./my_project --fps 60 --dimensions 1080x2400
-
-# Build a verified ZIP_STORED bootanimation.zip (with optional lossless PNG & trim.txt)
-bootanimix build ./my_project --output ./dist/bootanimation.zip --optimize-png --generate-trim
-
-# Export a flashable Magisk module with two-layer archive verification
-bootanimix export magisk ./my_project \
-  --output ./dist/magisk_bootanim.zip \
-  --id bootanimix_custom \
-  --target-path system/product/media/bootanimation.zip
-```
-
----
-
-## Known Limitations & Compatibility Notes
-
-- **No Physical Android Device / Emulator Attached in CI:** Desktop validation proves structural, image, and `ZIP_STORED` invariants against AOSP `FORMAT.md`, but cannot guarantee that every OEM's customized `BootAnimation` binary renders identical timing or memory behavior on hardware.
-- **OEM-Specific Formats & Paths:** Samsung OneUI uses proprietary `.qmg` boot animations and ignores `bootanimation.zip` on stock kernels. Google Pixel and modern Treble devices typically load `/product/media/bootanimation.zip` (use `--target-path system/product/media/bootanimation.zip` when exporting a Magisk module).
-- **Desktop Preview Approximations:** Watch clock glyphs (`clock_font.png`), boot progress (`progress_font.png`), and `dynamic_colors` end-color system properties (`persist.bootanim.color1..4`) depend on Android runtime properties and are disclosed with fidelity warnings in the preview engine.
-
----
-
-## Documentation
-
-- [Architecture Overview](docs/architecture.md)
-- [AOSP Format Support Matrix](docs/format-support.md)
-- [Compatibility & Magisk Overlay Notes](docs/compatibility.md)
-- [User Guide & Troubleshooting](docs/user-guide.md)
-- [2.x Baseline Audit Notes](docs/audit-2x.md)
-- [Test Fixture Provenance](tests/fixtures/README.md)
-- [Changelog](CHANGELOG.md)
+Contributors, human or not, should read [AGENTS.md](AGENTS.md) first. The [architecture overview](docs/architecture.md) explains how the pieces fit together, and the [changelog](CHANGELOG.md) lists what changed.
 
 ## License
 
-Released under the [MIT License](LICENSE).
+[MIT](LICENSE)

@@ -3,7 +3,7 @@ name: Release
 # Builds release artifacts for Windows, macOS, and Linux and attaches them to
 # a GitHub Release whenever a version tag (v*) is pushed.
 #
-#   git tag v3.0.0 && git push origin v3.0.0
+#   git tag v4.0.0 && git push origin v4.0.0
 #
 # Two product lines are published side by side on the same release:
 #
@@ -35,9 +35,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check that the tag matches every declared version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"${version}\"" Cargo.toml
+          grep -qx "version = \"${version}\"" apps/gui/src-tauri/Cargo.toml
+          test "$(jq -r .version apps/gui/package.json)" = "${version}"
       - uses: dtolnay/rust-toolchain@stable
       - name: Run unit, integration, and property tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   build:
     name: Build ${{ matrix.target }}
@@ -65,7 +72,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Build CLI and TUI (release mode)
-        run: cargo build --release -p bootanimix-cli -p bootanimix-tui --target ${{ matrix.target }}
+        run: cargo build --locked --release -p bootanimix-cli -p bootanimix-tui --target ${{ matrix.target }}
       - name: Smoke-test binaries
         shell: bash
         run: |

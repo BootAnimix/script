@@ -1,14 +1,43 @@
-use crate::archive::{inspect_zip_file, is_safe_archive_entry_path, ArchiveInspection};
+use crate::archive::{
+    deterministic_file_options, inspect_zip_file, is_safe_archive_entry_path, ArchiveInspection,
+};
 use crate::error::CoreError;
 use crate::manifest::{MagiskExportSettings, ProjectManifest};
 use crate::pipeline::{build_project_to_archive, BuildReport};
+use crate::util::{persist_over, temp_file_beside};
 use crate::validator::{validate_archive_file, ValidationOutcome};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+/// Recovery entry point. The Magisk app ignores it, but flashing from a custom
+/// recovery runs `update-binary`, which hands over to Magisk's own installer.
+const UPDATE_BINARY: &str = r#"#!/sbin/sh
+# Installs this module through the Magisk installation on the device.
+OUTFD=$2
+ZIPFILE=$3
+umask 022
+
+ui_print() { echo "$1"; }
+
+mount /data 2>/dev/null
+UTILS=/data/adb/magisk/util_functions.sh
+if [ ! -f "$UTILS" ]; then
+  ui_print "! Magisk v20.4 or newer must be installed first"
+  exit 1
+fi
+. "$UTILS"
+if [ "$MAGISK_VER_CODE" -lt 20400 ]; then
+  ui_print "! Please update Magisk to v20.4 or newer"
+  exit 1
+fi
+
+install_module
+exit 0
+"#;
+const UPDATER_SCRIPT: &str = "#MAGISK\n";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MagiskExportReport {
@@ -47,24 +76,29 @@ pub fn validate_magisk_settings(settings: &MagiskExportSettings) -> Result<(), C
         )));
     }
 
-    if settings.module_name.trim().is_empty() || settings.module_name.contains('\n') {
+    if settings.module_name.trim().is_empty() || settings.module_name.contains(['\r', '\n']) {
         return Err(CoreError::Pipeline(
             "Magisk module name must be a non-empty single-line string".to_string(),
         ));
     }
-    if settings.version.trim().is_empty() || settings.version.contains('\n') {
+    if settings.version.trim().is_empty() || settings.version.contains(['\r', '\n']) {
         return Err(CoreError::Pipeline(
             "Magisk module version must be a non-empty single-line string".to_string(),
         ));
     }
-    if settings.version_code == 0 {
+    // Magisk parses versionCode as a signed 32-bit integer.
+    if settings.version_code == 0 || settings.version_code > i32::MAX as u32 {
         return Err(CoreError::Pipeline(
             "Magisk module versionCode must be a positive integer".to_string(),
         ));
     }
 
     let tp = settings.target_path.trim_matches('/');
-    if !is_safe_archive_entry_path(tp) || !tp.starts_with("system/") || !tp.ends_with(".zip") {
+    if !is_safe_archive_entry_path(tp)
+        || tp.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !tp.starts_with("system/")
+        || !tp.ends_with(".zip")
+    {
         return Err(CoreError::Pipeline(format!(
             "Magisk target_path '{}' must be a safe relative path under 'system/' ending in '.zip' (e.g. 'system/media/bootanimation.zip' or 'system/product/media/bootanimation.zip')",
             settings.target_path
@@ -106,34 +140,30 @@ pub fn export_magisk_module(
     let inner_build_report = build_project_to_archive(manifest, project_dir, &inner_zip_path)?;
     let inner_bytes = std::fs::read(&inner_zip_path)?;
 
-    let parent_dir = output_module_zip
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent_dir)?;
-
-    let temp_outer = tempfile::NamedTempFile::new_in(parent_dir)?;
+    let temp_outer = temp_file_beside(output_module_zip, ".zip")?;
     {
         let mut zw = ZipWriter::new(temp_outer.as_file());
-        let fixed_time = DateTime::from_date_and_time(2025, 1, 1, 0, 0, 0)
-            .unwrap_or_else(|_| DateTime::default());
-        let stored_opts = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored)
-            .last_modified_time(fixed_time)
-            .unix_permissions(0o644);
-
-        zw.start_file("module.prop", stored_opts)
-            .map_err(|e| CoreError::Archive(format!("failed to write module.prop: {e}")))?;
-        zw.write_all(module_prop_text.as_bytes())?;
-
-        zw.start_file(&target_overlay_path, stored_opts)
-            .map_err(|e| CoreError::Archive(format!("failed to write inner zip: {e}")))?;
-        zw.write_all(&inner_bytes)?;
-
-        let mut finished = zw
-            .finish()
-            .map_err(|e| CoreError::Archive(format!("failed to finish module zip: {e}")))?;
-        finished.flush()?;
+        let options = deterministic_file_options(CompressionMethod::Stored);
+        let files: [(&str, &[u8]); 4] = [
+            (
+                "META-INF/com/google/android/update-binary",
+                UPDATE_BINARY.as_bytes(),
+            ),
+            (
+                "META-INF/com/google/android/updater-script",
+                UPDATER_SCRIPT.as_bytes(),
+            ),
+            ("module.prop", module_prop_text.as_bytes()),
+            (&target_overlay_path, &inner_bytes),
+        ];
+        for (name, bytes) in files {
+            zw.start_file(name, options)
+                .map_err(|e| CoreError::Archive(format!("failed to write {name}: {e}")))?;
+            zw.write_all(bytes)?;
+        }
+        zw.finish()
+            .map_err(|e| CoreError::Archive(format!("failed to finish module zip: {e}")))?
+            .flush()?;
     }
 
     // Independently verify the outer module archive AND extract/verify the inner bootanimation.zip
@@ -176,27 +206,30 @@ pub fn export_magisk_module(
     }
 
     let module_zip_size_bytes = std::fs::metadata(temp_outer.path())?.len();
-    temp_outer
-        .persist(output_module_zip)
-        .map_err(|e| CoreError::Io(e.error))?;
+    persist_over(temp_outer, output_module_zip)?;
 
     let install_instructions = vec![
-        format!("1. Copy '{}' to your Android device.", output_module_zip.display()),
-        "2. Open the Magisk app -> Modules -> Install from storage, and select the module ZIP.".to_string(),
+        format!("Copy '{}' to your phone.", output_module_zip.display()),
+        "Open the Magisk app, go to Modules, choose 'Install from storage', and pick the file.".to_string(),
         format!(
-            "3. Reboot to activate overlay at '/{}'. (If your ROM uses /product/media, re-export with target_path 'system/product/media/bootanimation.zip'.)",
-            target_overlay_path
+            "Restart the phone. If the old animation still plays, export again for {}.",
+            if target_overlay_path.starts_with("system/product/") {
+                "'system/media/bootanimation.zip'"
+            } else {
+                "'system/product/media/bootanimation.zip'"
+            }
         ),
         format!(
-            "4. To remove or recover: disable/remove '{}' in the Magisk app or delete /data/adb/modules/{} from recovery.",
-            manifest.magisk.module_name, manifest.magisk.module_id
+            "To go back, remove '{}' in the Magisk app, or delete /data/adb/modules/{} from recovery.",
+            manifest.magisk.module_name.trim(),
+            manifest.magisk.module_id.trim()
         ),
     ];
 
     Ok(MagiskExportReport {
         module_zip_path: output_module_zip.display().to_string(),
         module_zip_size_bytes,
-        module_id: manifest.magisk.module_id.clone(),
+        module_id: manifest.magisk.module_id.trim().to_string(),
         target_overlay_path,
         inner_build_report,
         outer_entries: outer_names,
@@ -208,7 +241,7 @@ pub fn export_magisk_module(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::import_frame_sequence_dir;
+    use crate::import::import_frame_sequence_dir;
     use crate::validator::encode_solid_png;
 
     #[test]
@@ -238,6 +271,14 @@ mod tests {
         let report = export_magisk_module(&manifest, &proj_dir, &mod_zip).unwrap();
         assert!(report.inner_stored_verified);
         assert!(report.outer_entries.contains(&"module.prop".to_string()));
+        assert!(report
+            .outer_entries
+            .iter()
+            .any(|e| e.ends_with("/updater-script")));
+        assert!(
+            !UPDATE_BINARY.contains('\r'),
+            "shell scripts need LF endings"
+        );
         assert!(report
             .outer_entries
             .contains(&"system/product/media/bootanimation.zip".to_string()));

@@ -1,72 +1,79 @@
-# BootAnimix 3.5.1 User Guide & Troubleshooting
+# User guide
 
-## 1. Importing & Creating a Project
+## How a boot animation works
 
-You can start a project from a directory of numbered PNG/JPG frames, an existing `bootanimation.zip`, or an MP4/WebM video (when FFmpeg is installed):
+A `bootanimation.zip` holds folders of images, called parts, and a text file, `desc.txt`, that says how to play them. Most animations use three parts: an intro that plays once, a loop that repeats until the phone is ready, and a short outro.
 
-```bash
-# Import a directory of PNG frames at 60 FPS
-bootanimix import ./my_frames --output ./my_project --fps 60
+What happens to a part when boot finishes depends on its mode:
 
-# Import an existing bootanimation.zip for inspection and editing
-bootanimix import ./bootanimation.zip --output ./my_project
+| Mode | In the Studio | Use it for |
+| :--- | :--- | :--- |
+| `p` | Stop when boot finishes | intros and loops |
+| `c` | Always play to the end | a short outro |
+| `f` | Fade out when boot finishes | loops on recent Android versions |
 
-# Import a video file using FFmpeg (explicit dimensions and FPS)
-bootanimix import ./intro.mp4 --output ./my_project --fps 60 --dimensions 1080x2400
-```
+Holds and fades are counted in frames. At 30 frames per second, a hold of 15 lasts half a second.
 
-Source files are copied into `<project>/assets/` and referenced by `<project>/project.bootanimix.json`. Original files are never deleted or overwritten.
+## Studio
 
-## 2. Editing Parts, Repeats & Pauses
+### Start a project
 
-Each part in `desc.txt` has the form:
+Import a folder of images, a video or GIF, or an existing boot animation, or drop it onto the window. If a folder contains subfolders, each becomes a part. Frames are copied into a new project folder, and the originals are not touched.
 
-```text
-TYPE COUNT PAUSE PATH [FADE [#RGBHEX [CLOCK1 [CLOCK2]]]]
-```
+### Preview
 
-- **Playback Mode (`TYPE`):**
-  - `p`: Plays while the device is booting; stops immediately once Android sets `service.bootanim.exit`.
-  - `c`: Plays to completion even if Android finishes booting mid-part.
-  - `f`: Plays like `p`, but fades out over `FADE` frames when interrupted.
-- **Repeat Count (`COUNT`):**
-  - `1`, `2`, ...: Plays a fixed number of times.
-  - `0`: Loops **forever** until boot finishes. (Do not combine `c` with `0`, or the boot animation will never exit!)
-- **Pause Duration (`PAUSE`):**
-  - Measured in **frames** (not seconds!). A pause of `15` at `30 FPS` holds the final frame of the part for `0.5s` before advancing.
+Press <kbd>Space</kbd> to play. Loops are shown twice, then boot "finishes" at the flag. Drag the flag, or choose *Finish boot now* while playing, to check the hand-over to the outro at any moment.
 
-## 3. Building & Validating Archives
+### Edit
 
-```bash
-# Validate a project or bootanimation.zip (add --json for CI/scripts)
-bootanimix validate ./my_project
+- Drag parts and frames to reorder them. Shift-click and Ctrl-click select several frames.
+- *Play there and back*, in the menu above the frames, adds the frames in reverse so that a clip loops without a jump.
+- The right side has settings for the selected part, the whole animation, and *Checks*, which lists problems and often fixes them with one click.
+- Everything can be undone. Press <kbd>?</kbd> for all shortcuts.
 
-# Build a verified ZIP_STORED bootanimation.zip
-bootanimix build ./my_project --output ./dist/bootanimation.zip
+### Export
 
-# Optional explicit transformations during build:
-bootanimix build ./my_project --output ./dist/bootanimation.zip --optimize-png --generate-trim
-```
+*Magisk module* suits most rooted phones. *bootanimation.zip* is the plain file for ROM builds. *Video* makes an MP4 to share. Under *Size and quality*:
 
-## 4. Exporting a Flashable Magisk Module
+- *Make PNG files smaller* never changes a pixel.
+- *Crop empty borders* writes `trim.txt`, which saves a lot of graphics memory when only part of the screen moves.
+- *Scale frames* adapts the animation to another screen.
+
+## Command line
 
 ```bash
-bootanimix export magisk ./my_project \
-  --output ./dist/pixel_boot_module.zip \
-  --id bootanimix_custom \
-  --name "Custom Boot Animation" \
+bootanimix sample ./demo                              # create a sample project
+bootanimix import ./frames -o ./project --fps 30      # frames, or a folder per part
+bootanimix import ./clip.mp4 -o ./project --start 2 --end 6 --dimensions 1080x2400
+bootanimix import ./module.zip -o ./project --force   # replace an existing project
+bootanimix info ./project
+bootanimix validate ./project                         # or an archive
+bootanimix preview ./project --loop-limit 2 -o preview.mp4
+bootanimix build ./project -o bootanimation.zip --optimize-png --generate-trim
+bootanimix build ./project -o small.zip --resize 720x1600 --resize-mode contain
+bootanimix export magisk ./project -o module.zip \
+  --id my_boot --name "My boot animation" \
   --target-path system/product/media/bootanimation.zip
 ```
 
----
+Add `--json` to any command for machine-readable output. The exit code is 0 on success, 1 on an error, and 2 when `validate` finds that the animation is invalid.
+
+## Terminal workspace
+
+Run `bootanimix-tui ./project`. Keys 1 to 5 switch panes, `:` opens the command line, and pane 5 lists every command and key.
 
 ## Troubleshooting
 
-| Symptom / Diagnostic Code | Cause | Solution |
-| :--- | :--- | :--- |
-| **`BA-ARC-001`: Compressed entries found** | Archive was created with standard ZIP Deflate (`method 8`). Android's `BootAnimation.cpp` requires uncompressed `ZIP_STORED` (`method 0`). | Import the archive into BootAnimix and run `bootanimix build` to repackage with verified `ZIP_STORED`. |
-| **Black screen or stock Android shine logo on boot** | Either `desc.txt` is inside a subfolder (`my_folder/desc.txt`), entries are compressed, or the last line of `desc.txt` had no trailing newline. | Run `bootanimix validate bootanimation.zip` to check root `desc.txt`, frame dimensions, and storage mode. |
-| **Magisk module flashes cleanly, but boot animation doesn't change** | Your device reads `/product/media/bootanimation.zip` instead of `/system/media/bootanimation.zip` (common on Pixel / Treble ROMs), or runs Samsung OneUI (`.qmg`). | Re-export the Magisk module with `--target-path system/product/media/bootanimation.zip`. |
-| **`BA-DSC-004`: `c` part with `COUNT=0`** | A play-to-completion (`c`) part is configured to loop infinitely (`0`). | Change the part mode to `p` (or `f`), or set a finite repeat count (`1`). |
-| **`BA-FRM-003`: Frame dimension mismatch** | One or more PNG/JPG frames do not match the header `WIDTH HEIGHT` (or `trim.txt` `WxH`). | Pass `--resize WIDTHxHEIGHT` during `bootanimix build` or update the header dimensions in the Inspector. |
-| **FFmpeg not found (`bootanimix doctor`)** | `ffmpeg` is not installed or not in your system `PATH`. | Install FFmpeg (`winget install Gyan.FFmpeg`, `brew install ffmpeg`, or `apt install ffmpeg`). Note that ZIP inspection, validation, frame import, and builds work without FFmpeg. |
+**The phone still shows the old animation.** Phones look in different places. Export the Magisk module again for the other location (*Where the phone looks for it*, or `--target-path`). Pixels and many newer phones use `system/product/media/bootanimation.zip`. Samsung phones ignore the file altogether.
+
+**The phone shows the plain Android logo.** Android rejected the file. Run `bootanimix validate` on it. Typical causes are compressed entries (`BA-ARC-001`) and a `desc.txt` that is not at the top level (`BA-ARC-004`). Importing the file and exporting it again fixes compression.
+
+**The animation stutters.** Repeating parts are kept in graphics memory uncompressed. Use fewer frames in the loop, 30 frames per second, or *Crop empty borders*.
+
+**The phone never finishes booting.** A part that always plays to the end must not loop forever (`BA-DSC-004`). Disable the module in Magisk's safe mode, or delete its folder in `/data/adb/modules` from recovery.
+
+**Frames look squashed.** Their size differs from the animation size, and Android stretches them (`BA-FRM-003`). Change the size under *Animation*, or choose *Scale to fit on export*.
+
+**Export is blocked by unrecognised lines.** The imported `desc.txt` has lines that only a certain manufacturer understands (`BA-DSC-007`). Remove them under *Checks*, or pass `--drop-unknown`.
+
+**Videos cannot be imported.** Install FFmpeg (`winget install Gyan.FFmpeg`, `brew install ffmpeg`, or `apt install ffmpeg`), restart the app, and confirm with `bootanimix doctor`.

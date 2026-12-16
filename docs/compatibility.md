@@ -10,7 +10,7 @@ Android's `bootanimation` binary (`frameworks/base/cmds/bootanimation`) has a de
 
 - **Entry Ordering & Paths:**
   - `desc.txt` should be at the root of `bootanimation.zip` (no top-level wrapper folder like `my_anim/desc.txt`).
-  - Part frames are loaded in the order they appear / sort within their part directory. Using zero-padded sequential names (`00000.png`, `00001.png`, ...) and writing entries in deterministic sorted order avoids playback glitches.
+  - Frames play in byte order of their file names, so `10.png` comes before `2.png`. BootAnimix writes zero-padded names (`00000.png`, `00001.png`, ...).
   - Archive paths must always use forward slashes (`/`) even when built on Windows.
 
 ## 2. Image Formats (PNG vs JPEG)
@@ -21,7 +21,7 @@ Android's `bootanimation` binary (`frameworks/base/cmds/bootanimation`) has a de
   - 16-bit per channel PNGs or unusual interlaced PNGs can fail or render improperly on some older Skia/OpenGL ES decoders; warn when encountered.
 - **JPEG:**
   - Supported by AOSP's decoder in practice and used by many older animations (`main.py` in 2.x only output `.jpg`), but introduces lossy compression artifacts on flat logos/text and does not support transparency.
-  - BootAnimix 3.5.1 keeps source frames in their original format by default and uses PNG as the default when generating new frames.
+  - BootAnimix keeps source frames in their original format by default and uses PNG as the default when generating new frames.
 
 ## 3. Part Types & Timing (`p`, `c`, `f`, `$SYSTEM`)
 
@@ -31,7 +31,7 @@ Android's `bootanimation` binary (`frameworks/base/cmds/bootanimation`) has a de
 
 ## 4. System Overlay Paths (Magisk)
 
-While AOSP checks `/system/media/bootanimation.zip` first and `/oem/media/bootanimation.zip` second, real devices vary:
+AOSP looks in the boot animation APEX first, then in `/product/media`, `/oem/media`, and `/system/media`, and plays the first `bootanimation.zip` it finds. Real devices vary:
 - **AOSP / LineageOS / most custom ROMs:** `/system/media/bootanimation.zip`
 - **Google Pixel / modern Treble devices:** Often `/system/product/media/bootanimation.zip` (mounted at `/product/media/bootanimation.zip`)
 - **Some OEMs (OnePlus / Xiaomi / Nothing):** May use `/system/product/media/bootanimation.zip` or `/system/system_ext/media/bootanimation.zip`. Samsung OneUI uses proprietary `.qmg` files and does **not** play `bootanimation.zip` without a custom bootanimation binary.

@@ -111,11 +111,18 @@ pub struct ClockPosition {
     pub y: ClockCoord,
 }
 
-/// Optional `dynamic_colors PATH #RGB1 #RGB2 #RGB3 #RGB4` line in `desc.txt`.
+/// Optional `dynamic_colors PATH #RGB1 #RGB2 #RGB3 #RGB4 [START END]` line in `desc.txt`.
+///
+/// `START`/`END` are undocumented in `FORMAT.md` but read by `BootAnimation.cpp`:
+/// the frame range inside `PATH` over which the colour transition runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicColors {
     pub part_path: String,
     pub start_colors: [RgbColor; 4],
+    #[serde(default)]
+    pub transition_start: Option<u32>,
+    #[serde(default)]
+    pub transition_end: Option<u32>,
 }
 
 /// Trim geometry (`WxH+X+Y`) from `trim.txt`.
@@ -152,6 +159,24 @@ impl TrimRect {
 impl fmt::Display for TrimRect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}x{}+{}+{}", self.width, self.height, self.x, self.y)
+    }
+}
+
+impl PartDeclaration {
+    /// A part that plays once, can be interrupted, and has no extras.
+    pub fn simple(path: impl Into<String>) -> Self {
+        Self {
+            mode: PlaybackMode::PlayInterruptible,
+            repeat: RepeatCount::Finite(1),
+            pause_frames: 0,
+            path: path.into(),
+            background_color: None,
+            clock: None,
+        }
+    }
+
+    pub fn is_system(&self) -> bool {
+        self.mode == PlaybackMode::SystemFallback
     }
 }
 

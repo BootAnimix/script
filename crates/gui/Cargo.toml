@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Studio session state and editing operations shared by the BootAnimix 3.5.1 desktop GUI"
+description = "Studio session state and editing operations shared by the BootAnimix desktop GUI"
 
 [lib]
 name = "bootanimix_gui_lib"
@@ -13,7 +13,4 @@ path = "src/lib.rs"
 [dependencies]
 bootanimix-core = { path = "../core" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-
-[dev-dependencies]
 tempfile = "3.10"

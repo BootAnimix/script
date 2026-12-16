@@ -1,130 +1,181 @@
 //! Tauri 2 shell for BootAnimix Studio.
 //!
 //! This crate owns the desktop window and the IPC surface. All real work is
-//! delegated to `bootanimix-core` (through the `bootanimix-gui` session
-//! layer), so the same code paths the CLI and TUI exercise are the ones the
-//! studio drives.
+//! delegated to `bootanimix-core` through the `bootanimix-gui` session, so the
+//! studio runs the same code paths as the CLI and TUI.
 //!
-//! The Svelte frontend calls these commands by name. The names are part of the
-//! public contract with `apps/gui/src/lib/bridge.ts`:
-//!
-//! | command                | arguments                      | returns              |
-//! |------------------------|--------------------------------|----------------------|
-//! | `gui_get_snapshot`     | `selectedPartOnly`             | `WorkspaceSnapshot`  |
-//! | `gui_replace_manifest` | `manifest`, `selectedPartOnly` | `WorkspaceSnapshot`  |
-//! | `gui_undo`             | `selectedPartOnly`             | `WorkspaceSnapshot`  |
-//! | `gui_redo`             | `selectedPartOnly`             | `WorkspaceSnapshot`  |
-//! | `gui_save_project`     | `projectDir`                   | `WorkspaceSnapshot`  |
-//! | `gui_open_project`     | `projectDir`                   | `WorkspaceSnapshot`  |
-//! | `gui_build_archive`    | `outputPath`                   | `BuildReport`        |
-//! | `gui_export_magisk`    | `outputPath`                   | `MagiskExportReport` |
+//! Command names and argument names are a contract with
+//! `apps/gui/src/lib/bridge.ts`. Every command is `async`: Tauri runs plain
+//! commands on the main thread, where decoding a project would freeze the
+//! window.
 
+use bootanimix_core::{FfmpegInfo, ImportOptions, ProjectManifest};
+use bootanimix_gui_lib::{
+    ExportKind, ExportResult, PreviewOptions, SourceInfo, Studio, WorkspaceSnapshot,
+};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use tauri::{Manager, State};
 
-use bootanimix_core::{BuildReport, MagiskExportReport, ProjectManifest};
-use bootanimix_gui_lib::{GuiBackendState, ManagedGuiState, WorkspaceSnapshot};
-use tauri::State;
+type Session<'a> = State<'a, Studio>;
+type Snapshot = Result<WorkspaceSnapshot, String>;
 
-/// Shared studio session state managed by Tauri.
-type StudioState<'a> = State<'a, ManagedGuiState>;
-
-fn lock<'a>(
-    state: &'a StudioState<'_>,
-) -> Result<std::sync::MutexGuard<'a, GuiBackendState>, String> {
-    state
-        .0
-        .lock()
-        .map_err(|e| format!("studio state lock poisoned: {e}"))
+/// Turn a panic into an error. Otherwise the IPC call would never be answered
+/// and the interface would wait for it forever.
+fn guarded<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("Something went wrong inside the app. Please try again.".into()))
 }
 
-/// Current workspace snapshot (manifest, validation, playback schedule).
-#[tauri::command]
-fn gui_get_snapshot(
-    state: StudioState<'_>,
-    selected_part_only: Option<usize>,
-) -> Result<WorkspaceSnapshot, String> {
-    lock(&state)?.snapshot(selected_part_only)
+#[tauri::command(async)]
+fn studio_snapshot(studio: Session<'_>, preview: PreviewOptions) -> Snapshot {
+    guarded(|| studio.snapshot(preview))
 }
 
-/// Replace the in-memory manifest and return the resulting snapshot.
-#[tauri::command]
-fn gui_replace_manifest(
-    state: StudioState<'_>,
+#[tauri::command(async)]
+fn studio_open(studio: Session<'_>, path: PathBuf) -> Snapshot {
+    guarded(|| studio.open_project(&path))
+}
+
+#[tauri::command(async)]
+fn studio_close(studio: Session<'_>) -> Snapshot {
+    guarded(|| studio.close_project())
+}
+
+/// Create the sample in the app's own data folder and open it.
+#[tauri::command(async)]
+fn studio_open_sample(app: tauri::AppHandle, studio: Session<'_>) -> Snapshot {
+    guarded(|| {
+        let data = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        studio.open_sample(&data.join("Sample animation"))
+    })
+}
+
+#[tauri::command(async)]
+fn studio_inspect_source(studio: Session<'_>, path: PathBuf) -> Result<SourceInfo, String> {
+    guarded(|| studio.inspect_source(&path))
+}
+
+#[tauri::command(async)]
+fn studio_destination_holds_project(studio: Session<'_>, path: PathBuf) -> bool {
+    studio.destination_holds_project(&path)
+}
+
+/// Join a folder and a project name with the platform's separator.
+#[tauri::command(async)]
+fn studio_join_path(parent: PathBuf, name: String) -> String {
+    parent.join(name).display().to_string()
+}
+
+#[tauri::command(async)]
+fn studio_import(
+    studio: Session<'_>,
+    source: PathBuf,
+    destination: PathBuf,
+    options: ImportOptions,
+) -> Snapshot {
+    guarded(|| studio.import(&source, &destination, &options))
+}
+
+#[tauri::command(async)]
+fn studio_save(studio: Session<'_>, preview: PreviewOptions) -> Snapshot {
+    guarded(|| studio.save(preview))
+}
+
+#[tauri::command(async)]
+fn studio_replace_manifest(
+    studio: Session<'_>,
     manifest: ProjectManifest,
-    selected_part_only: Option<usize>,
-) -> Result<WorkspaceSnapshot, String> {
-    lock(&state)?.replace_manifest(manifest, selected_part_only)
+    label: String,
+    preview: PreviewOptions,
+) -> Snapshot {
+    guarded(|| studio.replace_manifest(manifest, &label, preview))
 }
 
-/// Undo the last edit and return the resulting snapshot.
-#[tauri::command]
-fn gui_undo(
-    state: StudioState<'_>,
-    selected_part_only: Option<usize>,
-) -> Result<WorkspaceSnapshot, String> {
-    lock(&state)?.undo(selected_part_only)
+#[tauri::command(async)]
+fn studio_undo(studio: Session<'_>, preview: PreviewOptions) -> Snapshot {
+    guarded(|| studio.undo(preview))
 }
 
-/// Redo the last undone edit and return the resulting snapshot.
-#[tauri::command]
-fn gui_redo(
-    state: StudioState<'_>,
-    selected_part_only: Option<usize>,
-) -> Result<WorkspaceSnapshot, String> {
-    lock(&state)?.redo(selected_part_only)
+#[tauri::command(async)]
+fn studio_redo(studio: Session<'_>, preview: PreviewOptions) -> Snapshot {
+    guarded(|| studio.redo(preview))
 }
 
-/// Persist the manifest to `<projectDir>/project.bootanimix.json`.
-#[tauri::command]
-fn gui_save_project(
-    state: StudioState<'_>,
-    project_dir: Option<String>,
-) -> Result<WorkspaceSnapshot, String> {
-    let mut guard = lock(&state)?;
-    let dir = project_dir.map(PathBuf::from);
-    guard.save_project(dir.as_deref())?;
-    guard.snapshot(None)
+#[tauri::command(async)]
+fn studio_add_frames(
+    studio: Session<'_>,
+    part: String,
+    files: Vec<PathBuf>,
+    insert_at: Option<usize>,
+    preview: PreviewOptions,
+) -> Snapshot {
+    guarded(|| studio.add_frames(&part, &files, insert_at, preview))
 }
 
-/// Open a project directory and load `project.bootanimix.json` from it.
-#[tauri::command]
-fn gui_open_project(
-    state: StudioState<'_>,
-    project_dir: String,
-) -> Result<WorkspaceSnapshot, String> {
-    lock(&state)?.open_project(&PathBuf::from(project_dir))
+#[tauri::command(async)]
+fn studio_set_audio(
+    studio: Session<'_>,
+    part: String,
+    file: PathBuf,
+    preview: PreviewOptions,
+) -> Snapshot {
+    guarded(|| studio.set_audio(&part, &file, preview))
 }
 
-/// Build a verified `ZIP_STORED` boot animation from the current project.
-#[tauri::command]
-fn gui_build_archive(state: StudioState<'_>, output_path: String) -> Result<BuildReport, String> {
-    lock(&state)?.build_archive(&PathBuf::from(output_path))
+/// Image bytes, sent as a raw body instead of a JSON array of numbers.
+#[tauri::command(async)]
+fn studio_read_frame(
+    studio: Session<'_>,
+    relative_path: String,
+) -> Result<tauri::ipc::Response, String> {
+    guarded(|| studio.read_frame(&relative_path)).map(tauri::ipc::Response::new)
 }
 
-/// Export a flashable Magisk module containing the verified inner archive.
-#[tauri::command]
-fn gui_export_magisk(
-    state: StudioState<'_>,
-    output_path: String,
-) -> Result<MagiskExportReport, String> {
-    lock(&state)?.export_magisk(&PathBuf::from(output_path))
+#[tauri::command(async)]
+fn studio_suggest_output(studio: Session<'_>, kind: ExportKind) -> Result<String, String> {
+    guarded(|| studio.suggest_output(kind))
+}
+
+#[tauri::command(async)]
+fn studio_export(
+    studio: Session<'_>,
+    kind: ExportKind,
+    output: PathBuf,
+) -> Result<ExportResult, String> {
+    guarded(|| studio.export(kind, &output))
+}
+
+#[tauri::command(async)]
+fn studio_ffmpeg(studio: Session<'_>) -> FfmpegInfo {
+    studio.ffmpeg()
 }
 
 /// Build and run the desktop studio.
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(ManagedGuiState::default())
+        .plugin(tauri_plugin_opener::init())
+        .manage(Studio::default())
         .invoke_handler(tauri::generate_handler![
-            gui_get_snapshot,
-            gui_replace_manifest,
-            gui_undo,
-            gui_redo,
-            gui_save_project,
-            gui_open_project,
-            gui_build_archive,
-            gui_export_magisk
+            studio_snapshot,
+            studio_open,
+            studio_close,
+            studio_open_sample,
+            studio_inspect_source,
+            studio_destination_holds_project,
+            studio_join_path,
+            studio_import,
+            studio_save,
+            studio_replace_manifest,
+            studio_undo,
+            studio_redo,
+            studio_add_frames,
+            studio_set_audio,
+            studio_read_frame,
+            studio_suggest_output,
+            studio_export,
+            studio_ffmpeg
         ])
         .run(tauri::generate_context!())
         .expect("error while running BootAnimix Studio");

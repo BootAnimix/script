@@ -1,5 +1,40 @@
 # Changelog
 
+## [4.0.0] - Unreleased
+
+The Studio was rebuilt around real previews and a guided tour, and the whole suite was checked against AOSP's `BootAnimation.cpp`.
+
+### Added
+- **Studio:** a guided tour for newcomers, a welcome screen with recent projects, and a generated sample animation.
+- **Studio:** import folders, videos, GIFs, archives, and Magisk modules from the app or by dropping them onto the window.
+- **Studio:** the preview shows the actual frames, at full speed for 1080×2400 at 60 fps, with trims, backgrounds, and fades. Choose when boot finishes and watch the hand-over.
+- **Studio:** drag to reorder parts and frames, select several frames, duplicate, reverse, play there and back, rename parts, add a boot sound, and set the fade length and export options.
+- **Studio:** problems can be fixed with one click, and closing or switching projects asks about unsaved changes.
+- **Studio:** export a preview video, show exports in their folder, and use the keyboard for everything.
+- **CLI:** `sample`, `import --start`, `--end`, and `--force`, `build --drop-unknown`, `preview --boot-exit-tick` and `--loop-limit`, module metadata options for `export magisk`, and exit code 2 for invalid animations.
+- **TUI:** pixel preview, background jobs, confirmation before losing changes, undo and save shortcuts, and pasting paths.
+- **Core:** import of one folder per part, unpacked animations, and Magisk modules, and checks for `desc.txt` lines that a device reads differently (`BA-DSC-008`), unusable part names (`BA-DSC-009`), and graphics memory (`BA-PRF-002`).
+- Magisk modules can also be flashed from recovery.
+- `AGENTS.md`, and a smoke test that drives the release build of the Studio.
+
+### Changed
+- Videos imported at a fixed size get black bars instead of being stretched.
+- Missing clock and progress fonts are no longer warnings, because Android has built-in ones.
+- The Studio no longer uses the Carbon component library. Its selects reported changes that nobody made.
+- The core API changed: edits go through `EditableProjectSession::edit`, and importing has moved from `pipeline` to `import`.
+
+### Fixed
+- Boot progress never appeared on devices, because the header contained `p` where Android expects a number.
+- A second edit in the Studio discarded the first one.
+- Export messages in the Studio showed `undefined`.
+- Settings could be applied to the wrong part when an animation had a `$SYSTEM` part or used a folder twice.
+- JPEG frames were re-encoded during lossless optimization.
+- Trimmed frames were resized and trimmed again as if they were full frames.
+- Failed imports and builds no longer leave partial projects or damaged archives behind.
+- The preview now follows Android when boot finishes during a fade, a hold, or an endless part.
+- Numbered names such as `shot (1).png` are sorted correctly, and hidden macOS files are ignored.
+- Piping CLI output into a program that closes early no longer causes a panic.
+
 ## [3.5.1] - 2026-10-21
 
 ### Changed

@@ -1,8 +1,10 @@
+use crate::archive::is_safe_archive_entry_path;
 use crate::error::CoreError;
 use crate::model::{
     AnimationDescriptor, ClockCoord, ClockPosition, DynamicColors, PartDeclaration, PlaybackMode,
     RepeatCount, RgbColor,
 };
+use serde::{Deserialize, Serialize};
 
 /// Parse `desc.txt` in strict mode (rejects unrecognized directives).
 pub fn parse_descriptor(input: &str) -> Result<AnimationDescriptor, CoreError> {
@@ -14,6 +16,103 @@ pub fn parse_descriptor_lenient(input: &str) -> Result<AnimationDescriptor, Core
     parse_descriptor_with_options(input, true)
 }
 
+/// Something in a raw `desc.txt` that parses here but misbehaves on a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescriptorLint {
+    pub line: usize,
+    pub message: String,
+    pub remediation: String,
+    /// The device drops or misreads the affected line entirely.
+    pub breaks_playback: bool,
+}
+
+/// Compare raw `desc.txt` text with what `BootAnimation.cpp` really does with it.
+///
+/// Android's reader is line-and-`sscanf` based, so a few byte-level details that
+/// any reasonable parser forgives change the result on hardware.
+pub fn lint_descriptor_text(input: &str) -> Vec<DescriptorLint> {
+    let mut lints = Vec::new();
+    if input.starts_with('\u{feff}') {
+        lints.push(DescriptorLint {
+            line: 1,
+            message: "desc.txt starts with a UTF-8 byte order mark, which Android cannot parse"
+                .to_string(),
+            remediation: "Save desc.txt as plain UTF-8 without a BOM.".to_string(),
+            breaks_playback: true,
+        });
+    }
+
+    let meaningful = |line: &str| {
+        let t = line.trim_start_matches('\u{feff}').trim();
+        !t.is_empty() && !t.starts_with('#')
+    };
+    if !input.ends_with('\n') {
+        if let Some(last) = input.lines().last().filter(|l| meaningful(l)) {
+            lints.push(DescriptorLint {
+                line: input.lines().count(),
+                message: format!(
+                    "desc.txt has no trailing newline, so Android ignores its last line ('{}')",
+                    last.trim()
+                ),
+                remediation: "End desc.txt with a newline.".to_string(),
+                breaks_playback: true,
+            });
+        }
+    }
+
+    let mut header_seen = false;
+    for (idx, raw) in input.lines().enumerate().filter(|(_, l)| meaningful(l)) {
+        if !header_seen {
+            header_seen = true;
+            if raw.split_whitespace().nth(3) == Some("p") {
+                lints.push(DescriptorLint {
+                    line: idx + 1,
+                    message: "header progress flag is 'p', but Android reads an integer there and leaves progress off"
+                        .to_string(),
+                    remediation: "Use '1' as the fourth header field to show boot progress."
+                        .to_string(),
+                    breaks_playback: false,
+                });
+            }
+        }
+        // `lines()` strips '\r', but Android compares this keyword byte for byte.
+        if raw.trim() == "$SYSTEM" && input.contains("$SYSTEM\r") {
+            lints.push(DescriptorLint {
+                line: idx + 1,
+                message:
+                    "$SYSTEM line ends with a carriage return, so Android does not recognise it"
+                        .to_string(),
+                remediation: "Save desc.txt with LF line endings.".to_string(),
+                breaks_playback: true,
+            });
+        }
+    }
+    lints
+}
+
+/// Check a part directory name that is about to be written into `desc.txt`.
+///
+/// `desc.txt` is whitespace separated, so a name containing a space or newline
+/// would corrupt the declaration it appears in.
+pub fn validate_part_name(name: &str) -> Result<(), CoreError> {
+    let problem = if name.is_empty() {
+        "is empty"
+    } else if name.len() > 200 {
+        "is longer than 200 bytes"
+    } else if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        "contains whitespace"
+    } else if name.starts_with('$') || name.starts_with('#') {
+        "starts with a reserved character"
+    } else if name.ends_with('/') || !is_safe_archive_entry_path(name) {
+        "is not a safe relative directory name"
+    } else {
+        return Ok(());
+    };
+    Err(CoreError::InvalidDescriptor(format!(
+        "part name '{name}' {problem}"
+    )))
+}
+
 fn parse_descriptor_with_options(
     input: &str,
     preserve_unknown: bool,
@@ -23,6 +122,7 @@ fn parse_descriptor_with_options(
     let mut parts: Vec<PartDeclaration> = Vec::new();
     let mut preserved_directives: Vec<crate::model::UnknownDirective> = Vec::new();
 
+    let input = input.trim_start_matches('\u{feff}');
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -93,7 +193,7 @@ fn parse_header_tokens(
         return Err(CoreError::DescriptorParse {
             line: line_no,
             message: format!(
-                "header must have 3 or 4 fields (WIDTH HEIGHT FPS [p]), found {}",
+                "header must have 3 or 4 fields (WIDTH HEIGHT FPS [PROGRESS]), found {}",
                 tokens.len()
             ),
         });
@@ -104,16 +204,21 @@ fn parse_header_tokens(
     let fps = parse_positive_u32(tokens[2], "FPS", line_no)?;
 
     let show_progress = if tokens.len() == 4 {
-        if tokens[3] == "p" {
-            true
-        } else {
-            return Err(CoreError::DescriptorParse {
-                line: line_no,
-                message: format!(
-                    "invalid header progress flag '{}' (expected 'p')",
-                    tokens[3]
-                ),
-            });
+        // Android reads `%d` and enables progress for any non-zero value.
+        // BootAnimix <= 3.5.1 wrote 'p' here, so it is still understood.
+        match tokens[3] {
+            "p" => true,
+            other => {
+                other
+                    .parse::<i32>()
+                    .map_err(|_| CoreError::DescriptorParse {
+                        line: line_no,
+                        message: format!(
+                            "invalid header progress flag '{other}' (expected 0 or 1)"
+                        ),
+                    })?
+                    != 0
+            }
         }
     } else {
         false
@@ -123,10 +228,10 @@ fn parse_header_tokens(
 }
 
 fn parse_dynamic_colors(tokens: &[&str], line_no: usize) -> Result<DynamicColors, CoreError> {
-    if tokens.len() != 6 {
+    if !(6..=8).contains(&tokens.len()) {
         return Err(CoreError::DescriptorParse {
             line: line_no,
-            message: "dynamic_colors requires PATH and 4 #RRGGBB colors".to_string(),
+            message: "dynamic_colors requires PATH and 4 #RRGGBB colors, optionally followed by START and END frames".to_string(),
         });
     }
     let part_path = validate_part_path(tokens[1], line_no)?;
@@ -137,9 +242,17 @@ fn parse_dynamic_colors(tokens: &[&str], line_no: usize) -> Result<DynamicColors
             message: format!("invalid hex color '{}' in dynamic_colors", token),
         })?;
     }
+    let frame_arg = |idx: usize, field: &str| {
+        tokens
+            .get(idx)
+            .map(|t| parse_u32(t, field, line_no))
+            .transpose()
+    };
     Ok(DynamicColors {
         part_path,
         start_colors: colors,
+        transition_start: frame_arg(6, "START")?,
+        transition_end: frame_arg(7, "END")?,
     })
 }
 
@@ -322,22 +435,36 @@ pub fn serialize_descriptor(desc: &AnimationDescriptor) -> Result<String, CoreEr
         ));
     }
 
+    for part in desc.parts.iter().filter(|p| !p.is_system()) {
+        validate_part_name(&part.path)?;
+    }
+    if let Some(dyn_colors) = &desc.dynamic_colors {
+        validate_part_name(&dyn_colors.part_path)?;
+    }
+
     let mut out = String::new();
     if desc.show_progress {
-        out.push_str(&format!("{} {} {} p\n", desc.width, desc.height, desc.fps));
+        out.push_str(&format!("{} {} {} 1\n", desc.width, desc.height, desc.fps));
     } else {
         out.push_str(&format!("{} {} {}\n", desc.width, desc.height, desc.fps));
     }
 
     if let Some(dyn_colors) = &desc.dynamic_colors {
         out.push_str(&format!(
-            "dynamic_colors {} {} {} {} {}\n",
+            "dynamic_colors {} {} {} {} {}",
             dyn_colors.part_path,
             dyn_colors.start_colors[0],
             dyn_colors.start_colors[1],
             dyn_colors.start_colors[2],
             dyn_colors.start_colors[3],
         ));
+        if let Some(start) = dyn_colors.transition_start {
+            out.push_str(&format!(" {start}"));
+            if let Some(end) = dyn_colors.transition_end {
+                out.push_str(&format!(" {end}"));
+            }
+        }
+        out.push('\n');
     }
 
     for part in &desc.parts {
@@ -409,6 +536,59 @@ mod tests {
         assert!(serialized.ends_with('\n'));
         let reparsed = parse_descriptor(&serialized).expect("should round-trip");
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn progress_flag_is_written_as_the_integer_android_reads() {
+        for raw in ["100 200 30 1\np 1 0 a\n", "100 200 30 p\np 1 0 a\n"] {
+            let parsed = parse_descriptor(raw).unwrap();
+            assert!(parsed.show_progress);
+            assert!(serialize_descriptor(&parsed)
+                .unwrap()
+                .starts_with("100 200 30 1\n"));
+        }
+        assert!(
+            !parse_descriptor("100 200 30 0\np 1 0 a\n")
+                .unwrap()
+                .show_progress
+        );
+        assert!(parse_descriptor("100 200 30 x\np 1 0 a\n").is_err());
+    }
+
+    #[test]
+    fn dynamic_colors_transition_frames_round_trip() {
+        let raw = "8 8 30\ndynamic_colors a #010203 #040506 #070809 #0A0B0C 4 20\np 1 0 a\n";
+        let parsed = parse_descriptor(raw).unwrap();
+        let colors = parsed.dynamic_colors.as_ref().unwrap();
+        assert_eq!(
+            (colors.transition_start, colors.transition_end),
+            (Some(4), Some(20))
+        );
+        assert_eq!(serialize_descriptor(&parsed).unwrap(), raw);
+    }
+
+    #[test]
+    fn lints_report_lines_that_android_drops() {
+        assert!(lint_descriptor_text("8 8 30\np 1 0 a\n").is_empty());
+        let missing = lint_descriptor_text("8 8 30\np 1 0 a");
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].line, 2);
+        assert!(missing[0].breaks_playback);
+        let bom = "\u{feff}8 8 30 p\np 1 0 a\n";
+        assert_eq!(lint_descriptor_text(bom).len(), 2);
+        assert!(parse_descriptor(bom).is_ok());
+        assert_eq!(lint_descriptor_text("8 8 30\r\n$SYSTEM\r\n").len(), 1);
+    }
+
+    #[test]
+    fn refuses_to_serialize_part_names_that_would_corrupt_the_file() {
+        let mut desc = parse_descriptor("8 8 30\np 1 0 a\n").unwrap();
+        for bad in ["my part", "a\nc 0 0 b", "", "../x", "$SYSTEM", "a/"] {
+            desc.parts[0].path = bad.to_string();
+            assert!(serialize_descriptor(&desc).is_err(), "{bad:?}");
+        }
+        desc.parts[0].path = "media/part0".to_string();
+        assert!(serialize_descriptor(&desc).is_ok());
     }
 
     #[test]

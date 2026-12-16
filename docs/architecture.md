@@ -1,91 +1,67 @@
-# BootAnimix 3.5.1 Architecture
+# Architecture
 
-BootAnimix 3.5.1 is organized around a single shared Rust library (`bootanimix-core`) consumed by three first-class interfaces:
+One Rust library, `bootanimix-core`, holds every rule about boot animations. The three applications are thin layers over it.
 
 ```text
-bootanimix/
-├── Cargo.toml                  # Rust workspace root (core, cli, tui, gui)
-├── crates/
-│   ├── core/                   # Shared domain model, parser, archive engine, validator, scheduler
-│   ├── cli/                    # Static-argument CLI (`bootanimix`)
-│   ├── tui/                    # Persistent Ratatui terminal workspace (`bootanimix-tui`)
-│   └── gui/                    # Studio session state & editing operations (no Tauri dependency)
-├── apps/
-│   └── gui/                    # Svelte 5 + TypeScript visual editor (BootAnimix Studio)
-│       ├── src/                # Carbon-based workspace, canvas renderer, timeline, inspector
-│       │   └── lib/bridge.ts   # IPC bridge to the Rust session
-│       ├── brand/              # Master square/circle brand artwork
-│       └── src-tauri/          # Tauri 2 shell (its own Cargo workspace)
-│           ├── src/lib.rs      # `#[tauri::command]` IPC surface
-│           ├── capabilities/   # Tauri v2 permission grants
-│           └── icons/          # Generated Windows/macOS/Linux icon set
-├── docs/                       # Format matrix, compatibility notes, architecture, guides
-└── tests/fixtures/             # Provenance and synthetic fixture documentation
+                        bootanimix-core
+        ┌───────────────┬──────┴────────────┐
+  bootanimix-cli   bootanimix-tui     bootanimix-gui      (session, no Tauri)
+                                            │
+                                  apps/gui/src-tauri      (window and IPC)
+                                            │
+                                     apps/gui/src         (Svelte interface)
 ```
 
-### Studio design system
+## Project folder
 
-The Studio frontend is built on IBM's Carbon Design System through
-`carbon-components-svelte` (Gray 100 theme). Layout, spacing, colour and form
-controls come from Carbon; the only product-specific styling is the app shell
-(three-pane workspace, preview stage, filmstrip) and the logo gradient.
+```text
+my_project/
+├── project.bootanimix.json     the manifest: descriptor, frame lists, export settings
+├── assets/<part>/…             copies of the imported frames and sounds
+├── clock_font.png              optional, as is progress_font.png
+└── dist/                       default place for exports from the Studio
+```
 
-- **Typography:** IBM Plex Sans/Mono via `@fontsource`, bundled into the app.
-  Carbon's precompiled theme CSS contains `@font-face` rules pointing at IBM's
-  CDN; `stripRemoteCarbonFonts()` in `vite.config.ts` removes them so the Tauri
-  build never performs a runtime font request (the CSP only allows `'self'`).
-- **Production CSS:** `carbon-preprocess-svelte`'s `optimizeImports` and
-  `optimizeCss` keep only the Carbon styles the shell uses.
-- **Icons:** the master artwork lives in `apps/gui/brand/`. Regenerate every
-  platform icon with
-  `npx @tauri-apps/cli@2 icon brand/bootanimix-square-1024.png --output src-tauri/icons`,
-  then remove the generated `android/` and `ios/` folders (desktop-only target).
+The manifest refers to assets by relative path, so a project can be moved. Editing only changes the manifest: frames are reordered, duplicated, and removed by changing references, which keeps undo cheap and the files on disk untouched.
 
-### Why the Tauri shell is a separate Cargo workspace
+## `crates/core`
 
-`apps/gui/src-tauri` declares its own `[workspace]` root rather than joining the
-repository workspace. Two reasons:
+| Module | Responsibility |
+| :--- | :--- |
+| `model`, `descriptor` | Typed `desc.txt`, parser, deterministic writer, and lints for lines that a device would read differently than a person |
+| `frames` | Natural ordering (`f2` before `f10`), and zero-padded output names |
+| `archive` | Safe ZIP reading, and writing of verified `ZIP_STORED` archives. Rejects traversal, oversized entries, and names that differ only in case |
+| `manifest` | The project file: versioning, atomic saving, path checks |
+| `import` | Folders, part folders, unpacked animations, archives, Magisk modules, videos. Everything is staged and swapped in at the end, so a failed import changes nothing |
+| `transform` | Per-frame work during export: resize, trim, flatten, convert, lossless PNG |
+| `pipeline`, `magisk` | Build `bootanimation.zip`, wrap it in a module, verify both layers |
+| `validator` | Diagnostics with stable codes. `ValidationCache` remembers decoded headers by file size and time, so checking after every edit stays fast |
+| `playback` | The frame-by-frame schedule, a port of the logic in `BootAnimation.cpp`, and video export |
+| `editor` | Undo and redo over manifest snapshots, with labels and a saved marker |
+| `sample` | Generates the sample project |
 
-1. **Toolchain isolation.** The Tauri runtime links against platform webview
-   toolchains (`webkit2gtk` on Linux). Keeping it detached means
-   `cargo test --workspace` and the CLI/TUI release builds never require a
-   browser engine or the corresponding system packages.
-2. **Cross-compilation.** Tauri does not support meaningful cross-compilation,
-   so each OS must build on a native runner. A detached workspace gives the
-   bundler its own `target/` directory and lockfile, which is what the Tauri
-   CLI expects when the project is not the repository root.
+CPU-heavy loops over frames use `util::parallel_map`, which keeps results in order.
 
-The shared editing logic lives in `crates/gui`, which *is* part of the main
-workspace and is covered by the normal test suite. The Tauri shell is a thin
-IPC adapter over it.
+## The Studio
 
-The legacy 2.x Python tooling (`main.py`, `pyproject.toml`, `requirements.txt`) was removed on 19 October 2026 once the Rust core covered every workflow it provided. Its history remains in Git and the defects found in it are recorded in `docs/audit-2x.md`.
+**Session (`crates/gui`).** `Studio` owns the open project behind a mutex that is held only to read or swap state. Slow work runs on a copy. Each operation returns a complete `WorkspaceSnapshot` with the manifest, diagnostics, playback schedule, undo labels, and saved state. The interface never patches its own copy.
 
-## Core Responsibilities (`crates/core`)
+**Shell (`apps/gui/src-tauri`).** One async command per session method. Frames travel as raw bytes. A panic becomes an error message, so the interface is never left waiting. The shell is a separate Cargo workspace, which keeps webview libraries out of CLI and TUI builds.
 
-1. **`model.rs` & `descriptor.rs` (`desc.txt` Parser & Serializer)**
-   - Parses and serializes AOSP `desc.txt` headers (`WIDTH HEIGHT FPS [p]`), optional `dynamic_colors`, and part declarations (`p`, `c`, `f`, `$SYSTEM`) including `#RRGGBB` backgrounds and watch `CLOCK1`/`CLOCK2` coordinates.
-   - Represents infinite loops (`COUNT == 0`) explicitly via `RepeatCount::Infinite` and pause holds in integer frames (`pause_frames: u32`).
-   - Always emits a trailing LF (`\n`) so Android's `BootAnimation.cpp` never drops the final declaration.
-   - Refuses to overwrite descriptors that contain preserved unknown vendor directives (`preserved_directives`).
+**Interface (`apps/gui/src`).**
 
-2. **`frames.rs` (Deterministic Frame Ordering)**
-   - Sorts numbered sequences naturally (`frame_1.png`, `frame_2.png`, `frame_10.png`) independent of OS filesystem traversal order.
-   - Detects duplicate logical frame numbers (`01.png` vs `001.png`), mixed prefixes, and numbering gaps.
-   - Generates canonical zero-padded names (`00000.png`, `00001.png`, ...) only when building output archives.
+| File | Responsibility |
+| :--- | :--- |
+| `lib/studio.svelte.ts` | All state and actions. Edits are queued, so quick changes cannot overwrite each other |
+| `lib/player.svelte.ts` | The playhead. Follows the clock, not the decoder |
+| `lib/frames.svelte.ts` | Decodes frames at display size off the main thread, ahead of the playhead, within a memory budget |
+| `lib/tour.svelte.ts` | Steps of the guided tour |
+| `components/` | One file per panel or dialog |
 
-3. **`archive.rs` (Safe ZIP Engine & Mandatory `ZIP_STORED` Verification)**
-   - `inspect_zip_file`: Read-only inspection of central directory entries, compression methods, CRC32s, duplicate names, and path safety.
-   - `write_stored_bootanimation_zip`: Writes entries in deterministic order (`desc.txt` first) with `CompressionMethod::Stored` (`0`), then **reopens the written file** to verify that every entry has compression code `0` before committing transactionally over the destination.
-   - `safe_extract_zip`: Rejects `..` traversal, absolute/drive-prefixed paths, backslashes, symlinks, and entries exceeding per-file (64 MiB) or total (2 GiB) decompression bounds.
+The interface uses no component library. Shared controls and design tokens are in `app.css`, icons come from `carbon-icons-svelte`, and IBM Plex is bundled. The content security policy allows no remote requests.
 
-4. **`validator.rs` (Structured Diagnostics)**
-   - Emits stable diagnostic codes (`BA-ARC-001`..`005`, `BA-DSC-001`..`007`, `BA-FRM-001`..`005`, `BA-TRM-001`, `BA-PRF-001`) with severity, file/line context, remediation guidance, and `blocks_export`.
+**Icons.** The artwork is in `apps/gui/brand/`. Regenerate the platform icons in `apps/gui` with `npx tauri icon brand/bootanimix-square-1024.png --output src-tauri/icons`, then delete the generated `android/` and `ios/` folders.
 
-5. **`pipeline.rs` & `magisk.rs` (Import, Explicit Transforms, Build & Magisk Export)**
-   - Keeps source assets immutable. Pixel transformations (resize, alpha flatten, format conversion, pixel-verified lossless PNG recompression, and `trim.txt` bounding-box calculation) run only when explicitly enabled.
-   - Packages two-layer Magisk modules (`module.prop` + `system/media/bootanimation.zip` or custom overlay target) and verifies both outer and inner ZIP archives independently.
+## Preview model
 
-6. **`playback.rs` & `editor.rs` (Preview Scheduler & Undo/Redo Session)**
-   - Computes timeline ticks, loop iterations, pause holds, and `f`-part fade-out opacity without loading all decoded images into RAM.
-   - `EditableProjectSession` maintains bounded undo/redo stacks over lightweight `ProjectManifest` snapshots.
+The schedule is computed for a limited window, 3600 ticks in the Studio. Since a real boot has no fixed length, endless parts play twice and then boot "finishes". From there, `p` parts stop, `c` parts play out, and the first `f` part fades. Users can move that moment themselves. `is_infinite`, `window_capped`, and `fidelity_warnings` record where the schedule differs from a device.
