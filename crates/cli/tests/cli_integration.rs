@@ -121,3 +121,78 @@ fn cli_returns_nonzero_on_invalid_input_and_missing_paths() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(cli_bin()).args(args).output().unwrap()
+}
+
+#[test]
+fn import_protects_existing_projects_unless_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("sample");
+    let sample = |extra: &[&str]| {
+        let mut args = vec!["sample".as_ref(), project.as_os_str()];
+        args.extend(extra.iter().map(AsRef::<std::ffi::OsStr>::as_ref));
+        run(&args)
+    };
+    assert!(sample(&[]).status.success());
+    let second = sample(&[]);
+    assert_eq!(second.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("--force"));
+    assert!(sample(&["--force"]).status.success());
+
+    // Video-only options are rejected instead of being silently ignored.
+    let zip = dir.path().join("boot.zip");
+    let built = run(&[
+        "build".as_ref(),
+        project.as_os_str(),
+        "--output".as_ref(),
+        zip.as_os_str(),
+    ]);
+    assert!(built.status.success());
+    let import = run(&[
+        "import".as_ref(),
+        zip.as_os_str(),
+        "--output".as_ref(),
+        dir.path().join("again").as_os_str(),
+        "--start".as_ref(),
+        "1".as_ref(),
+    ]);
+    assert_eq!(import.status.code(), Some(1));
+    assert!(!dir.path().join("again").exists());
+}
+
+#[test]
+fn validate_exit_code_distinguishes_invalid_from_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    run(&["sample".as_ref(), project.as_os_str()]);
+    let validate = || {
+        run(&["validate".as_ref(), project.as_os_str()])
+            .status
+            .code()
+    };
+    assert_eq!(validate(), Some(0));
+    std::fs::remove_file(project.join("assets/part0/00000.png")).unwrap();
+    assert_eq!(validate(), Some(2));
+    std::fs::remove_file(project.join("project.bootanimix.json")).unwrap();
+    assert_eq!(validate(), Some(1));
+}
+
+#[test]
+fn closed_stdout_does_not_panic() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    run(&["sample".as_ref(), project.as_os_str()]);
+    let mut child = Command::new(cli_bin())
+        .args(["--json".as_ref(), "preview".as_ref(), project.as_os_str()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+}

@@ -1,15 +1,27 @@
-use crate::archive::{inspect_zip_file, is_safe_archive_entry_path, ArchiveInspection};
+use crate::archive::{
+    inspect_zip_file, is_safe_archive_entry_path, split_entry_path, ArchiveInspection,
+    MAX_SINGLE_ENTRY_BYTES,
+};
+use crate::descriptor::validate_part_name;
 use crate::error::CoreError;
 use crate::frames::{order_frame_names, FrameFormat};
 use crate::manifest::ProjectManifest;
 use crate::model::{AnimationDescriptor, PlaybackMode, RepeatCount, TrimRect};
+use crate::util::parallel_map;
 use image::{ColorType, GenericImageView};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use zip::ZipArchive;
+use DiagnosticSeverity::{Error, Info, Warning};
+
+/// Largest width or height accepted for an animation or a frame.
+pub const MAX_DIMENSION: u32 = 16_384;
+/// Highest frame rate accepted for a project.
+pub const MAX_FPS: u32 = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +50,31 @@ pub struct Diagnostic {
     pub blocks_export: bool,
 }
 
+impl Diagnostic {
+    fn new(
+        severity: DiagnosticSeverity,
+        code: &str,
+        target: Option<&str>,
+        message: impl Into<String>,
+        remediation: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.to_string(),
+            severity,
+            message: message.into(),
+            file_or_part: target.map(str::to_string),
+            line: None,
+            remediation: remediation.into(),
+            blocks_export: severity == Error,
+        }
+    }
+
+    fn at_line(mut self, line: usize) -> Self {
+        self.line = Some(line);
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PerformanceSummary {
     pub total_frames: usize,
@@ -58,20 +95,18 @@ pub struct ValidationReport {
 
 impl ValidationReport {
     pub fn from_parts(
-        diagnostics: Vec<Diagnostic>,
+        mut diagnostics: Vec<Diagnostic>,
         performance: PerformanceSummary,
         descriptor: Option<AnimationDescriptor>,
     ) -> Self {
-        let has_error = diagnostics
+        // Most severe first; the sort is stable, so related findings stay together.
+        diagnostics.sort_by_key(|d| std::cmp::Reverse((d.blocks_export, d.severity)));
+        let outcome = if diagnostics
             .iter()
-            .any(|d| d.severity == DiagnosticSeverity::Error || d.blocks_export);
-        let has_warning = diagnostics
-            .iter()
-            .any(|d| d.severity == DiagnosticSeverity::Warning);
-
-        let outcome = if has_error {
+            .any(|d| d.severity == Error || d.blocks_export)
+        {
             ValidationOutcome::Invalid
-        } else if has_warning {
+        } else if diagnostics.iter().any(|d| d.severity == Warning) {
             ValidationOutcome::ValidWithWarnings
         } else {
             ValidationOutcome::Valid
@@ -86,241 +121,204 @@ impl ValidationReport {
     }
 }
 
+/// Everything the validator needs to know about one image, without its pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImageProbe {
+    byte_len: u64,
+    decoded: Result<(u32, u32, ColorType), String>,
+}
+
+impl ImageProbe {
+    /// Fully decodes the image: a truncated PNG has a perfectly good header.
+    fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            byte_len: bytes.len() as u64,
+            decoded: image::load_from_memory(bytes)
+                .map(|img| {
+                    let (w, h) = img.dimensions();
+                    (w, h, img.color())
+                })
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+type FileStamp = (u64, Option<SystemTime>);
+
+/// Remembers decoded-image facts between validations of the same project.
+///
+/// An editor re-validates after every small edit; without this each edit would
+/// decode every frame again. Entries are invalidated by file size and
+/// modification time.
+#[derive(Debug, Default)]
+pub struct ValidationCache {
+    probes: HashMap<PathBuf, (FileStamp, ImageProbe)>,
+}
+
+impl ValidationCache {
+    /// Probe all `paths`, decoding only files that are new or changed.
+    /// `None` marks a file that cannot be read.
+    fn probe_files(&mut self, paths: &HashSet<PathBuf>) -> HashMap<PathBuf, Option<ImageProbe>> {
+        let paths: Vec<&PathBuf> = paths.iter().collect();
+        let known = &self.probes;
+        let probed = parallel_map(&paths, |_, path| {
+            let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+            let stamp = (meta.len(), meta.modified().ok());
+            if let Some((_, probe)) = known.get(*path).filter(|(s, _)| *s == stamp) {
+                return Some((stamp, probe.clone()));
+            }
+            let bytes = std::fs::read(path).ok()?;
+            Some((stamp, ImageProbe::from_bytes(&bytes)))
+        });
+
+        // Entries that are no longer referenced are kept: undo brings them back.
+        let mut results = HashMap::with_capacity(paths.len());
+        for (path, result) in paths.into_iter().zip(probed) {
+            match &result {
+                Some(entry) => self.probes.insert(path.clone(), entry.clone()),
+                None => self.probes.remove(path),
+            };
+            results.insert(path.clone(), result.map(|(_, probe)| probe));
+        }
+        results
+    }
+}
+
+/// Assets of one part directory, as found in an archive or referenced by a project.
+#[derive(Debug, Default)]
+struct PartAssets {
+    frames: Vec<String>,
+    trim_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A finished archive: judged by what a device would do with it.
+    Archive,
+    /// An editable project: judged by whether it can be built.
+    Project,
+}
+
 /// Validate a `bootanimation.zip` archive on disk.
 pub fn validate_archive_file(path: &Path) -> Result<ValidationReport, CoreError> {
     let inspection = inspect_zip_file(path)?;
     let mut diagnostics = Vec::new();
+    diagnose_archive_structure(&inspection, &mut diagnostics);
 
-    for unsafe_path in &inspection.unsafe_paths {
-        diagnostics.push(Diagnostic {
-            code: "BA-ARC-002".to_string(),
-            severity: DiagnosticSeverity::Error,
-            message: format!("Archive entry has unsafe path: '{unsafe_path}'"),
-            file_or_part: Some(unsafe_path.clone()),
-            line: None,
-            remediation:
-                "Remove parent-directory ('..'), absolute, or backslash paths from the archive."
-                    .to_string(),
-            blocks_export: true,
-        });
-    }
+    let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))
+        .map_err(|e| CoreError::Archive(format!("not a readable ZIP file: {e}")))?;
 
-    for dup in &inspection.duplicate_entries {
-        diagnostics.push(Diagnostic {
-            code: "BA-ARC-003".to_string(),
-            severity: DiagnosticSeverity::Error,
-            message: format!("Duplicate archive entry: '{dup}'"),
-            file_or_part: Some(dup.clone()),
-            line: None,
-            remediation: "Ensure every file in bootanimation.zip has a unique path.".to_string(),
-            blocks_export: true,
-        });
-    }
-
-    if !inspection.compressed_entries.is_empty() {
-        diagnostics.push(Diagnostic {
-            code: "BA-ARC-001".to_string(),
-            severity: DiagnosticSeverity::Error,
-            message: format!(
-                "{} archive entries use compression instead of ZIP_STORED (0), e.g. '{}'",
-                inspection.compressed_entries.len(),
-                inspection.compressed_entries[0]
-            ),
-            file_or_part: Some(inspection.compressed_entries[0].clone()),
-            line: None,
-            remediation: "Repackage bootanimation.zip using ZIP_STORED (compression method 0) for all entries.".to_string(),
-            blocks_export: true,
-        });
-    }
-
-    if !inspection.has_desc_txt {
-        diagnostics.push(Diagnostic {
-            code: "BA-ARC-004".to_string(),
-            severity: DiagnosticSeverity::Error,
-            message: "Missing required 'desc.txt' at root of archive".to_string(),
-            file_or_part: Some("desc.txt".to_string()),
-            line: None,
-            remediation: "Place 'desc.txt' at the root level of bootanimation.zip.".to_string(),
-            blocks_export: true,
-        });
-    }
-
-    if let Some(err_msg) = &inspection.descriptor_error {
-        diagnostics.push(Diagnostic {
-            code: "BA-DSC-001".to_string(),
-            severity: DiagnosticSeverity::Error,
-            message: format!("Failed to parse desc.txt: {err_msg}"),
-            file_or_part: Some("desc.txt".to_string()),
-            line: extract_line_from_error(err_msg),
-            remediation: "Fix the syntax error in desc.txt according to AOSP FORMAT.md."
-                .to_string(),
-            blocks_export: true,
-        });
-    }
-
-    let file = File::open(path)?;
-    let mut zip = ZipArchive::new(file).map_err(|e| CoreError::Archive(e.to_string()))?;
-
-    let mut part_entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut trim_entries: BTreeMap<String, String> = BTreeMap::new();
-    let mut total_image_bytes: u64 = 0;
+    let mut parts: BTreeMap<String, PartAssets> = BTreeMap::new();
     let mut has_clock_font = false;
     let mut has_progress_font = false;
-
-    for i in 0..zip.len() {
-        let mut entry = zip
-            .by_index(i)
-            .map_err(|e| CoreError::Archive(e.to_string()))?;
-        let name = entry.name().to_string();
-        if entry.is_dir() || !is_safe_archive_entry_path(&name) {
-            continue;
-        }
-        if name == "clock_font.png" {
-            has_clock_font = true;
-            continue;
-        }
-        if name == "progress_font.png" {
-            has_progress_font = true;
-            continue;
-        }
-
-        let segs: Vec<&str> = name.split('/').collect();
-        if segs.len() == 2 {
-            let part_name = segs[0].to_string();
-            let file_name = segs[1];
-            if file_name == "trim.txt" {
-                let mut text = String::new();
-                let _ = entry.read_to_string(&mut text);
-                trim_entries.insert(part_name, text);
-            } else if file_name == "audio.wav" {
-                // recognized optional audio
-            } else {
-                part_entries
-                    .entry(part_name)
-                    .or_default()
-                    .push(file_name.to_string());
-                total_image_bytes = total_image_bytes.saturating_add(entry.size());
+    let mut total_image_bytes: u64 = 0;
+    for info in inspection.entries.iter().filter(|e| !e.is_dir) {
+        let name = info.name.as_str();
+        match name {
+            "clock_font.png" => has_clock_font = true,
+            "progress_font.png" => has_progress_font = true,
+            _ if !is_safe_archive_entry_path(name) => {}
+            _ => {
+                let Some((dir, leaf)) = split_entry_path(name) else {
+                    continue;
+                };
+                let part = parts.entry(dir.to_string()).or_default();
+                match leaf {
+                    "trim.txt" => {
+                        let mut text = String::new();
+                        if let Ok(entry) = zip.by_name(name) {
+                            // Unreadable text surfaces as malformed trim lines below.
+                            let _ = entry.take(MAX_SINGLE_ENTRY_BYTES).read_to_string(&mut text);
+                        }
+                        part.trim_text = Some(text);
+                    }
+                    "audio.wav" => {}
+                    _ => {
+                        part.frames.push(leaf.to_string());
+                        total_image_bytes =
+                            total_image_bytes.saturating_add(info.uncompressed_size);
+                    }
+                }
             }
         }
     }
 
     if let Some(desc) = &inspection.parsed_descriptor {
-        validate_descriptor_semantics(
+        diagnose_descriptor(
             desc,
-            &part_entries,
-            &trim_entries,
-            has_clock_font,
-            has_progress_font,
+            &parts,
+            (has_clock_font, has_progress_font),
+            Source::Archive,
             &mut diagnostics,
         );
 
-        // Inspect actual frame images inside each declared part
-        for part in &desc.parts {
-            if part.mode == PlaybackMode::SystemFallback {
+        let mut checked = HashSet::new();
+        for decl in desc.parts.iter().filter(|p| !p.is_system()) {
+            let Some(assets) = parts.get(&decl.path) else {
+                continue;
+            };
+            if !checked.insert(decl.path.as_str()) {
                 continue;
             }
-            if let Some(files) = part_entries.get(&part.path) {
-                match order_frame_names(files) {
-                    Ok(seq_report) => {
-                        if seq_report.inconsistent_padding {
-                            diagnostics.push(Diagnostic {
-                                code: "BA-FRM-004".to_string(),
-                                severity: DiagnosticSeverity::Warning,
-                                message: format!(
-                                    "Part '{}' has inconsistent zero-padding in frame filenames",
-                                    part.path
-                                ),
-                                file_or_part: Some(part.path.clone()),
-                                line: None,
-                                remediation: "Use consistent zero-padded frame names (e.g. 00000.png, 00001.png).".to_string(),
-                                blocks_export: false,
-                            });
-                        }
-                        if seq_report.has_numbering_gaps {
-                            diagnostics.push(Diagnostic {
-                                code: "BA-FRM-004".to_string(),
-                                severity: DiagnosticSeverity::Warning,
-                                message: format!(
-                                    "Part '{}' has gaps in frame numbering sequence",
-                                    part.path
-                                ),
-                                file_or_part: Some(part.path.clone()),
-                                line: None,
-                                remediation: "Verify no frames were accidentally dropped or renumber sequentially.".to_string(),
-                                blocks_export: false,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        diagnostics.push(Diagnostic {
-                            code: "BA-FRM-002".to_string(),
-                            severity: DiagnosticSeverity::Error,
-                            message: format!("Frame sequence error in '{}': {err}", part.path),
-                            file_or_part: Some(part.path.clone()),
-                            line: None,
-                            remediation: "Remove unsupported files or duplicate frame numbers from the part directory.".to_string(),
-                            blocks_export: true,
-                        });
-                    }
-                }
+            diagnose_frame_names(&decl.path, &assets.frames, &mut diagnostics);
 
-                // Checkarchive entry order vs numeric frame order
-                let mut prev_name: Option<String> = None;
-                for file_name in files {
-                    if let Some(prev) = &prev_name {
-                        if file_name < prev {
-                            diagnostics.push(Diagnostic {
-                                code: "BA-ARC-005".to_string(),
-                                severity: DiagnosticSeverity::Warning,
-                                message: format!(
-                                    "Archive entries in '{}' are not stored in lexicographical order ('{}' after '{}')",
-                                    part.path, file_name, prev
-                                ),
-                                file_or_part: Some(part.path.clone()),
-                                line: None,
-                                remediation: "Rebuild the archive so frame entries are written in sorted order.".to_string(),
-                                blocks_export: false,
-                            });
-                            break;
-                        }
-                    }
-                    prev_name = Some(file_name.clone());
-                }
+            // Android sorts frames by byte order and pairs trim.txt lines with
+            // that order, whatever order the archive stores them in.
+            let mut ordered = assets.frames.clone();
+            ordered.sort();
+            let trims = assets
+                .trim_text
+                .as_deref()
+                .map(parse_trim_lines)
+                .unwrap_or_default();
 
-                // Decode and validate each frame image in this part
-                let trim_rects = trim_entries
-                    .get(&part.path)
-                    .map(|t| parse_trim_lines(t))
-                    .unwrap_or_default();
-
-                for (idx, file_name) in files.iter().enumerate() {
-                    let entry_path = format!("{}/{}", part.path, file_name);
-                    if let Ok(mut zf) = zip.by_name(&entry_path) {
-                        let mut buf = Vec::new();
-                        if zf.read_to_end(&mut buf).is_ok() {
-                            let expected_dims = trim_rects
-                                .get(idx)
-                                .and_then(|r| *r)
-                                .map(|r| (r.width, r.height))
-                                .unwrap_or((desc.width, desc.height));
-                            validate_image_bytes(
-                                &buf,
-                                &entry_path,
-                                expected_dims,
-                                &mut diagnostics,
-                            );
-                        }
-                    }
+            let mut findings = FrameFindings::default();
+            const CHUNK: usize = 32;
+            for (chunk_index, chunk) in ordered.chunks(CHUNK).enumerate() {
+                let loaded: Vec<Result<Vec<u8>, String>> = chunk
+                    .iter()
+                    .map(|leaf| {
+                        let entry = zip
+                            .by_name(&format!("{}/{leaf}", decl.path))
+                            .map_err(|e| e.to_string())?;
+                        let mut bytes = Vec::new();
+                        entry
+                            .take(MAX_SINGLE_ENTRY_BYTES)
+                            .read_to_end(&mut bytes)
+                            .map_err(|e| e.to_string())?;
+                        Ok(bytes)
+                    })
+                    .collect();
+                let probes = parallel_map(&loaded, |_, item| match item {
+                    Ok(bytes) => ImageProbe::from_bytes(bytes),
+                    Err(message) => ImageProbe {
+                        byte_len: 0,
+                        decoded: Err(message.clone()),
+                    },
+                });
+                for (offset, (leaf, probe)) in chunk.iter().zip(&probes).enumerate() {
+                    let expected = trims
+                        .get(chunk_index * CHUNK + offset)
+                        .copied()
+                        .flatten()
+                        .map_or((desc.width, desc.height), |r| (r.width, r.height));
+                    findings.check(&format!("{}/{leaf}", decl.path), probe, Some(expected));
                 }
             }
+            findings.report(&decl.path, &mut diagnostics);
         }
     }
 
-    let perf = compute_performance_summary(&inspection, total_image_bytes, &mut diagnostics);
-
+    let performance = summarize_performance(
+        inspection.parsed_descriptor.as_ref(),
+        count_frames(&parts),
+        total_image_bytes,
+        inspection.archive_size_bytes,
+        &mut diagnostics,
+    );
     Ok(ValidationReport::from_parts(
         diagnostics,
-        perf,
+        performance,
         inspection.parsed_descriptor,
     ))
 }
@@ -330,485 +328,690 @@ pub fn validate_project(
     manifest: &ProjectManifest,
     project_dir: &Path,
 ) -> Result<ValidationReport, CoreError> {
+    validate_project_cached(manifest, project_dir, &mut ValidationCache::default())
+}
+
+/// [`validate_project`], reusing image facts from earlier calls.
+pub fn validate_project_cached(
+    manifest: &ProjectManifest,
+    project_dir: &Path,
+    cache: &mut ValidationCache,
+) -> Result<ValidationReport, CoreError> {
     let mut diagnostics = Vec::new();
-    let mut part_entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut trim_entries: BTreeMap<String, String> = BTreeMap::new();
+    let desc = &manifest.descriptor;
+    diagnose_transforms(manifest, &mut diagnostics);
+
+    // Only declared parts are built, and two declarations may share one directory.
+    let mut seen = HashSet::new();
+    let declared: Vec<_> = desc
+        .parts
+        .iter()
+        .filter(|p| !p.is_system() && seen.insert(p.path.as_str()))
+        .filter_map(|p| manifest.part(&p.path))
+        .collect();
+
+    let wanted: HashSet<PathBuf> = declared
+        .iter()
+        .flat_map(|part| &part.frames)
+        .filter_map(|f| ProjectManifest::resolve_asset_path(project_dir, &f.relative_path).ok())
+        .collect();
+    let probes = cache.probe_files(&wanted);
+
+    let mut parts: BTreeMap<String, PartAssets> = BTreeMap::new();
     let mut total_image_bytes: u64 = 0;
-    let mut per_part_frames: BTreeMap<String, usize> = BTreeMap::new();
+    for part in declared {
+        let mut findings = FrameFindings::default();
+        for frame in &part.frames {
+            let path = match ProjectManifest::resolve_asset_path(project_dir, &frame.relative_path)
+            {
+                Ok(path) => path,
+                Err(err) => {
+                    diagnostics.push(Diagnostic::new(
+                        Error,
+                        "BA-ARC-002",
+                        Some(&frame.relative_path),
+                        format!("Unsafe asset path '{}': {err}", frame.relative_path),
+                        "Use a relative path inside the project folder.",
+                    ));
+                    continue;
+                }
+            };
+            let Some(Some(probe)) = probes.get(&path) else {
+                findings.missing.push(frame.relative_path.clone());
+                continue;
+            };
+            total_image_bytes = total_image_bytes.saturating_add(probe.byte_len);
+            // An explicit resize accepts any input size.
+            let expected = manifest.transforms.resize.is_none().then(|| {
+                frame
+                    .trim
+                    .map_or((desc.width, desc.height), |t| (t.width, t.height))
+            });
+            findings.check(&frame.relative_path, probe, expected);
+        }
+        findings.report(&part.name, &mut diagnostics);
 
-    for part in &manifest.parts {
-        per_part_frames.insert(part.name.clone(), part.frames.len());
-        let mut names = Vec::new();
-        let mut trim_lines = Vec::new();
-        let mut any_trim = false;
-
-        for (idx, frame_ref) in part.frames.iter().enumerate() {
-            let file_name = Path::new(&frame_ref.relative_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&frame_ref.relative_path)
-                .to_string();
-            names.push(file_name);
-
-            if let Some(t) = frame_ref.trim {
-                any_trim = true;
-                trim_lines.push(t.to_string());
-            } else {
-                trim_lines.push(format!(
-                    "{}x{}+0+0",
-                    manifest.descriptor.width, manifest.descriptor.height
+        if let Some(audio) = &part.audio_relative_path {
+            if !project_dir.join(audio).is_file() {
+                diagnostics.push(Diagnostic::new(
+                    Error,
+                    "BA-DSC-005",
+                    Some(&part.name),
+                    format!("Part '{}' references missing audio '{audio}'", part.name),
+                    "Restore the audio file or remove it from the part.",
                 ));
             }
-
-            match ProjectManifest::resolve_asset_path(project_dir, &frame_ref.relative_path) {
-                Ok(full_path) => match std::fs::read(&full_path) {
-                    Ok(bytes) => {
-                        total_image_bytes = total_image_bytes.saturating_add(bytes.len() as u64);
-                        let expected_dims = if manifest.transforms.resize.is_some() {
-                            manifest
-                                .transforms
-                                .resize
-                                .map(|(w, h, _)| (w, h))
-                                .unwrap_or((manifest.descriptor.width, manifest.descriptor.height))
-                        } else if let Some(t) = frame_ref.trim {
-                            (t.width, t.height)
-                        } else {
-                            (manifest.descriptor.width, manifest.descriptor.height)
-                        };
-                        validate_image_bytes(
-                            &bytes,
-                            &frame_ref.relative_path,
-                            expected_dims,
-                            &mut diagnostics,
-                        );
-                    }
-                    Err(_) => {
-                        diagnostics.push(Diagnostic {
-                            code: "BA-DSC-005".to_string(),
-                            severity: DiagnosticSeverity::Error,
-                            message: format!(
-                                "Missing frame file '{}' (part '{}', frame #{})",
-                                frame_ref.relative_path, part.name, idx
-                            ),
-                            file_or_part: Some(frame_ref.relative_path.clone()),
-                            line: None,
-                            remediation: "Restore the missing frame file or remove its reference from the part.".to_string(),
-                            blocks_export: true,
-                        });
-                    }
-                },
-                Err(err) => {
-                    diagnostics.push(Diagnostic {
-                        code: "BA-ARC-002".to_string(),
-                        severity: DiagnosticSeverity::Error,
-                        message: format!("Unsafe asset path '{}': {err}", frame_ref.relative_path),
-                        file_or_part: Some(frame_ref.relative_path.clone()),
-                        line: None,
-                        remediation: "Use a relative path inside the project folder.".to_string(),
-                        blocks_export: true,
-                    });
-                }
-            }
         }
 
-        if any_trim {
-            trim_entries.insert(part.name.clone(), trim_lines.join("\n"));
-        }
-        part_entries.insert(part.name.clone(), names);
+        let full_canvas = TrimRect {
+            width: desc.width,
+            height: desc.height,
+            x: 0,
+            y: 0,
+        };
+        let trim_text = part.frames.iter().any(|f| f.trim.is_some()).then(|| {
+            part.frames
+                .iter()
+                .map(|f| f.trim.unwrap_or(full_canvas).to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        parts.insert(
+            part.name.clone(),
+            PartAssets {
+                frames: part
+                    .frames
+                    .iter()
+                    .map(|f| f.relative_path.clone())
+                    .collect(),
+                trim_text,
+            },
+        );
     }
 
-    validate_descriptor_semantics(
-        &manifest.descriptor,
-        &part_entries,
-        &trim_entries,
-        project_dir.join("clock_font.png").exists(),
-        project_dir.join("progress_font.png").exists(),
+    diagnose_descriptor(
+        desc,
+        &parts,
+        (
+            project_dir.join("clock_font.png").exists(),
+            project_dir.join("progress_font.png").exists(),
+        ),
+        Source::Project,
         &mut diagnostics,
     );
 
-    let dummy_inspection = ArchiveInspection {
-        archive_size_bytes: total_image_bytes,
-        entries: vec![],
-        duplicate_entries: vec![],
-        unsafe_paths: vec![],
-        compressed_entries: vec![],
-        has_desc_txt: true,
-        parsed_descriptor: Some(manifest.descriptor.clone()),
-        descriptor_error: None,
-        part_frame_counts: per_part_frames,
-    };
-    let perf = compute_performance_summary(&dummy_inspection, total_image_bytes, &mut diagnostics);
-
+    let performance = summarize_performance(
+        Some(desc),
+        count_frames(&parts),
+        total_image_bytes,
+        total_image_bytes,
+        &mut diagnostics,
+    );
     Ok(ValidationReport::from_parts(
         diagnostics,
-        perf,
-        Some(manifest.descriptor.clone()),
+        performance,
+        Some(desc.clone()),
     ))
 }
 
-fn validate_descriptor_semantics(
+fn count_frames(parts: &BTreeMap<String, PartAssets>) -> BTreeMap<String, usize> {
+    parts
+        .iter()
+        .map(|(name, assets)| (name.clone(), assets.frames.len()))
+        .collect()
+}
+
+fn diagnose_archive_structure(inspection: &ArchiveInspection, diagnostics: &mut Vec<Diagnostic>) {
+    for path in &inspection.unsafe_paths {
+        diagnostics.push(Diagnostic::new(
+            Error,
+            "BA-ARC-002",
+            Some(path),
+            format!("Archive entry has unsafe path: '{path}'"),
+            "Remove parent-directory ('..'), absolute, or backslash paths from the archive.",
+        ));
+    }
+    for dup in &inspection.duplicate_entries {
+        diagnostics.push(Diagnostic::new(
+            Error,
+            "BA-ARC-003",
+            Some(dup),
+            format!("Duplicate archive entry: '{dup}'"),
+            "Ensure every file in bootanimation.zip has a unique path.",
+        ));
+    }
+    if let Some(first) = inspection.compressed_entries.first() {
+        diagnostics.push(Diagnostic::new(
+            Error,
+            "BA-ARC-001",
+            Some(first),
+            format!(
+                "{} archive entries use compression instead of ZIP_STORED (0), e.g. '{first}'",
+                inspection.compressed_entries.len()
+            ),
+            "Repackage bootanimation.zip using ZIP_STORED (compression method 0) for all entries.",
+        ));
+    }
+    if !inspection.has_desc_txt {
+        // The classic mistake: zipping the folder instead of its contents.
+        let wrapped = inspection
+            .entries
+            .iter()
+            .find(|e| e.name.ends_with("/desc.txt"));
+        let message = match wrapped {
+            Some(entry) => format!(
+                "desc.txt is inside a folder ('{}') instead of at the root of the archive",
+                entry.name
+            ),
+            None => "Missing required 'desc.txt' at root of archive".to_string(),
+        };
+        diagnostics.push(Diagnostic::new(
+            Error,
+            "BA-ARC-004",
+            Some("desc.txt"),
+            message,
+            "Place 'desc.txt' at the root level of bootanimation.zip.",
+        ));
+    }
+    if let Some(message) = &inspection.descriptor_error {
+        let mut finding = Diagnostic::new(
+            Error,
+            "BA-DSC-001",
+            Some("desc.txt"),
+            format!("Failed to parse desc.txt: {message}"),
+            "Fix the syntax error in desc.txt according to AOSP FORMAT.md.",
+        );
+        finding.line = extract_line_from_error(message);
+        diagnostics.push(finding);
+    }
+    for lint in &inspection.descriptor_lints {
+        diagnostics.push(
+            Diagnostic::new(
+                if lint.breaks_playback { Error } else { Warning },
+                "BA-DSC-008",
+                Some("desc.txt"),
+                lint.message.clone(),
+                format!(
+                    "{} Importing the archive and building it again also fixes this.",
+                    lint.remediation
+                ),
+            )
+            .at_line(lint.line),
+        );
+    }
+}
+
+fn diagnose_transforms(manifest: &ProjectManifest, diagnostics: &mut Vec<Diagnostic>) {
+    if let Some((w, h, _)) = manifest.transforms.resize {
+        if !(1..=MAX_DIMENSION).contains(&w) || !(1..=MAX_DIMENSION).contains(&h) {
+            diagnostics.push(Diagnostic::new(
+                Error,
+                "BA-DSC-002",
+                None,
+                format!("Resize target {w}x{h} is out of range"),
+                format!("Choose a width and height between 1 and {MAX_DIMENSION}."),
+            ));
+        }
+    }
+    if let Some(fps) = manifest.transforms.target_fps {
+        if !(1..=MAX_FPS).contains(&fps) {
+            diagnostics.push(Diagnostic::new(
+                Error,
+                "BA-DSC-002",
+                None,
+                format!("Target frame rate {fps} is out of range"),
+                format!("Choose a frame rate between 1 and {MAX_FPS}."),
+            ));
+        }
+    }
+}
+
+fn diagnose_frame_names(part: &str, files: &[String], diagnostics: &mut Vec<Diagnostic>) {
+    if files.is_empty() {
+        return;
+    }
+    match order_frame_names(files) {
+        Ok(report) => {
+            let natural: Vec<&str> = report
+                .frames
+                .iter()
+                .map(|f| f.source_name.as_str())
+                .collect();
+            let mut device = natural.clone();
+            device.sort_unstable();
+            if natural != device {
+                diagnostics.push(Diagnostic::new(
+                    Warning,
+                    "BA-FRM-004",
+                    Some(part),
+                    format!("Frames in '{part}' are not zero-padded, so Android plays them out of order"),
+                    "Use zero-padded frame names (e.g. 00000.png, 00001.png). Importing and rebuilding renumbers them.",
+                ));
+            }
+            if report.has_numbering_gaps {
+                diagnostics.push(Diagnostic::new(
+                    Info,
+                    "BA-FRM-004",
+                    Some(part),
+                    format!("Part '{part}' has gaps in frame numbering sequence"),
+                    "Android ignores the gap. Check that no frames were dropped by accident.",
+                ));
+            }
+        }
+        Err(err) => diagnostics.push(Diagnostic::new(
+            Error,
+            "BA-FRM-002",
+            Some(part),
+            format!("Frame sequence error in '{part}': {err}"),
+            "Remove unsupported files or duplicate frame numbers from the part directory.",
+        )),
+    }
+
+    if let Some(pair) = files.windows(2).find(|pair| pair[1] < pair[0]) {
+        diagnostics.push(Diagnostic::new(
+            Warning,
+            "BA-ARC-005",
+            Some(part),
+            format!(
+                "Archive entries in '{part}' are not stored in lexicographical order ('{}' after '{}')",
+                pair[1], pair[0]
+            ),
+            "Rebuild the archive so frame entries are written in sorted order.",
+        ));
+    }
+}
+
+fn diagnose_descriptor(
     desc: &AnimationDescriptor,
-    part_entries: &BTreeMap<String, Vec<String>>,
-    trim_entries: &BTreeMap<String, String>,
-    has_clock_font: bool,
-    has_progress_font: bool,
+    parts: &BTreeMap<String, PartAssets>,
+    (has_clock_font, has_progress_font): (bool, bool),
+    source: Source,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if desc.width == 0 || desc.height == 0 || desc.fps == 0 {
-        diagnostics.push(Diagnostic {
-            code: "BA-DSC-002".to_string(),
-            severity: DiagnosticSeverity::Error,
-            message: format!(
-                "Invalid header dimensions or FPS: {}x{} @ {}fps",
-                desc.width, desc.height, desc.fps
-            ),
-            file_or_part: Some("desc.txt".to_string()),
-            line: Some(1),
-            remediation: "Specify positive integer values for WIDTH, HEIGHT, and FPS.".to_string(),
-            blocks_export: true,
-        });
+    let desc_txt = Some("desc.txt");
+    let in_range = |v: u32| (1..=MAX_DIMENSION).contains(&v);
+    if !in_range(desc.width) || !in_range(desc.height) || !in_range(desc.fps) {
+        diagnostics.push(
+            Diagnostic::new(
+                Error,
+                "BA-DSC-002",
+                desc_txt,
+                format!(
+                    "Invalid header dimensions or FPS: {}x{} @ {}fps",
+                    desc.width, desc.height, desc.fps
+                ),
+                format!(
+                    "Use a width and height between 1 and {MAX_DIMENSION} and a positive frame rate."
+                ),
+            )
+            .at_line(1),
+        );
     } else if desc.fps > 120 {
-        diagnostics.push(Diagnostic {
-            code: "BA-DSC-002".to_string(),
-            severity: DiagnosticSeverity::Warning,
-            message: format!(
-                "Unusually high FPS ({}) may drop frames on Android boot surfaceflinger",
-                desc.fps
-            ),
-            file_or_part: Some("desc.txt".to_string()),
-            line: Some(1),
-            remediation: "Use 30 or 60 FPS for reliable device playback.".to_string(),
-            blocks_export: false,
-        });
+        diagnostics.push(
+            Diagnostic::new(
+                Warning,
+                "BA-DSC-002",
+                desc_txt,
+                format!(
+                    "Unusually high FPS ({}) may drop frames on Android boot surfaceflinger",
+                    desc.fps
+                ),
+                "Use 30 or 60 FPS for reliable device playback.",
+            )
+            .at_line(1),
+        );
     }
 
     if desc.show_progress && !has_progress_font {
-        diagnostics.push(Diagnostic {
-            code: "BA-DSC-006".to_string(),
-            severity: DiagnosticSeverity::Warning,
-            message: "Header enables progress display ('p'), but 'progress_font.png' is not in the archive".to_string(),
-            file_or_part: Some("desc.txt".to_string()),
-            line: Some(1),
-            remediation: "Include progress_font.png at the archive root or disable progress display.".to_string(),
-            blocks_export: false,
-        });
+        diagnostics.push(Diagnostic::new(
+            Info,
+            "BA-DSC-006",
+            desc_txt,
+            "Boot progress uses the device's built-in font because 'progress_font.png' is not included",
+            "Nothing to do. Add progress_font.png at the project root for custom digits.",
+        ));
     }
 
-    if !desc.preserved_directives.is_empty() {
-        for unk in &desc.preserved_directives {
-            diagnostics.push(Diagnostic {
-                code: "BA-DSC-007".to_string(),
-                severity: DiagnosticSeverity::Warning,
-                message: format!(
-                    "Unrecognized directive on line {}: '{}'",
-                    unk.line_number, unk.raw_line
-                ),
-                file_or_part: Some("desc.txt".to_string()),
-                line: Some(unk.line_number),
-                remediation: "Remove the unsupported directive before rewriting desc.txt."
-                    .to_string(),
-                blocks_export: true,
-            });
-        }
+    for unknown in &desc.preserved_directives {
+        let mut finding = Diagnostic::new(
+            Warning,
+            "BA-DSC-007",
+            desc_txt,
+            format!(
+                "Unrecognized directive on line {}: '{}'",
+                unknown.line_number, unknown.raw_line
+            ),
+            "Remove the directive. Stock Android ignores it, but a vendor build may not.",
+        )
+        .at_line(unknown.line_number);
+        // A device simply skips the line, but rewriting desc.txt would drop it.
+        finding.blocks_export = source == Source::Project;
+        diagnostics.push(finding);
     }
 
     if desc.parts.is_empty() {
-        diagnostics.push(Diagnostic {
-            code: "BA-DSC-003".to_string(),
-            severity: DiagnosticSeverity::Error,
-            message: "Descriptor declares no animation parts".to_string(),
-            file_or_part: Some("desc.txt".to_string()),
-            line: None,
-            remediation: "Add at least one part declaration (e.g. 'p 1 0 part0').".to_string(),
-            blocks_export: true,
-        });
+        diagnostics.push(Diagnostic::new(
+            Error,
+            "BA-DSC-003",
+            desc_txt,
+            "The animation has no parts",
+            "Add at least one part with frames.",
+        ));
     }
 
-    let declared_paths: HashSet<&str> = desc.parts.iter().map(|p| p.path.as_str()).collect();
-    if let Some(dyn_colors) = &desc.dynamic_colors {
-        if !declared_paths.contains(dyn_colors.part_path.as_str()) {
-            diagnostics.push(Diagnostic {
-                code: "BA-DSC-006".to_string(),
-                severity: DiagnosticSeverity::Warning,
-                message: format!(
-                    "dynamic_colors references part '{}' which is not declared in desc.txt",
-                    dyn_colors.part_path
-                ),
-                file_or_part: Some("desc.txt".to_string()),
-                line: Some(2),
-                remediation: "Point dynamic_colors to an existing part name.".to_string(),
-                blocks_export: false,
-            });
+    if let Some(colors) = &desc.dynamic_colors {
+        if !desc.parts.iter().any(|p| p.path == colors.part_path) {
+            diagnostics.push(
+                Diagnostic::new(
+                    Warning,
+                    "BA-DSC-006",
+                    desc_txt,
+                    format!(
+                        "dynamic_colors references part '{}' which is not declared in desc.txt",
+                        colors.part_path
+                    ),
+                    "Point dynamic_colors to an existing part name.",
+                )
+                .at_line(2),
+            );
         }
     }
 
-    for part in &desc.parts {
-        if part.mode == PlaybackMode::SystemFallback {
-            continue;
-        }
+    let mut checked = HashSet::new();
+    for part in desc.parts.iter().filter(|p| !p.is_system()) {
+        let target = Some(part.path.as_str());
         if part.mode == PlaybackMode::PlayToCompletion && part.repeat == RepeatCount::Infinite {
-            diagnostics.push(Diagnostic {
-                code: "BA-DSC-004".to_string(),
-                severity: DiagnosticSeverity::Warning,
-                message: format!(
+            diagnostics.push(Diagnostic::new(
+                Warning,
+                "BA-DSC-004",
+                target,
+                format!(
                     "Part '{}' uses 'c' (play to completion) with COUNT=0 (infinite loop), which can prevent Android from finishing boot",
                     part.path
                 ),
-                file_or_part: Some(part.path.clone()),
-                line: None,
-                remediation: "Use 'p 0 ...' for infinite loops that should stop when boot completes, or set a finite COUNT on 'c' parts.".to_string(),
-                blocks_export: false,
-            });
+                "Use mode 'p' for a loop that stops when boot completes, or give this part a finite repeat count.",
+            ));
         }
-
         if part.clock.is_some() && !has_clock_font {
-            diagnostics.push(Diagnostic {
-                code: "BA-DSC-006".to_string(),
-                severity: DiagnosticSeverity::Warning,
-                message: format!(
-                    "Part '{}' specifies clock coordinates, but 'clock_font.png' is missing",
+            diagnostics.push(Diagnostic::new(
+                Info,
+                "BA-DSC-006",
+                target,
+                format!(
+                    "The clock in part '{}' uses the device's built-in font because 'clock_font.png' is not included",
                     part.path
                 ),
-                file_or_part: Some(part.path.clone()),
-                line: None,
-                remediation: "Add clock_font.png at the archive root or remove clock coordinates."
-                    .to_string(),
-                blocks_export: false,
-            });
+                "Nothing to do. Add clock_font.png at the project root for custom digits.",
+            ));
+        }
+        if !checked.insert(part.path.as_str()) {
+            continue; // Assets of a repeated directory were already examined.
+        }
+        if let Err(err) = validate_part_name(&part.path) {
+            diagnostics.push(Diagnostic::new(
+                Error,
+                "BA-DSC-009",
+                target,
+                err.to_string(),
+                "Rename the part using letters, digits, '-', '_' or '.'.",
+            ));
         }
 
-        match part_entries.get(&part.path) {
-            Some(files) if !files.is_empty() => {
-                if let Some(trim_text) = trim_entries.get(&part.path) {
-                    let parsed_trims = parse_trim_lines(trim_text);
-                    if parsed_trims.len() != files.len() {
-                        diagnostics.push(Diagnostic {
-                            code: "BA-TRM-001".to_string(),
-                            severity: DiagnosticSeverity::Error,
-                            message: format!(
-                                "Part '{}' trim.txt has {} lines, but part contains {} frames",
-                                part.path,
-                                parsed_trims.len(),
-                                files.len()
-                            ),
-                            file_or_part: Some(format!("{}/trim.txt", part.path)),
-                            line: None,
-                            remediation: "Ensure trim.txt has exactly one WxH+X+Y line per frame in the part.".to_string(),
-                            blocks_export: true,
-                        });
-                    }
-                    for (idx, maybe_rect) in parsed_trims.iter().enumerate() {
-                        match maybe_rect {
-                            Some(rect) => {
-                                if rect.x.saturating_add(rect.width) > desc.width
-                                    || rect.y.saturating_add(rect.height) > desc.height
-                                {
-                                    diagnostics.push(Diagnostic {
-                                        code: "BA-TRM-001".to_string(),
-                                        severity: DiagnosticSeverity::Error,
-                                        message: format!(
-                                            "trim.txt line {} ({}) in '{}' exceeds animation bounds {}x{}",
-                                            idx + 1,
-                                            rect,
-                                            part.path,
-                                            desc.width,
-                                            desc.height
-                                        ),
-                                        file_or_part: Some(format!("{}/trim.txt", part.path)),
-                                        line: Some(idx + 1),
-                                        remediation: "Ensure X+W <= WIDTH and Y+H <= HEIGHT for every trim rectangle.".to_string(),
-                                        blocks_export: true,
-                                    });
-                                }
-                            }
-                            None => {
-                                diagnostics.push(Diagnostic {
-                                    code: "BA-TRM-001".to_string(),
-                                    severity: DiagnosticSeverity::Error,
-                                    message: format!(
-                                        "Malformed trim.txt entry on line {} in '{}'",
-                                        idx + 1,
-                                        part.path
-                                    ),
-                                    file_or_part: Some(format!("{}/trim.txt", part.path)),
-                                    line: Some(idx + 1),
-                                    remediation: "Format each trim.txt line as WxH+X+Y (e.g. 500x300+100+200).".to_string(),
-                                    blocks_export: true,
-                                });
-                            }
-                        }
-                    }
+        match parts.get(&part.path) {
+            Some(assets) if !assets.frames.is_empty() => {
+                if let Some(text) = &assets.trim_text {
+                    diagnose_trim(desc, &part.path, text, assets.frames.len(), diagnostics);
                 }
             }
-            _ => {
-                diagnostics.push(Diagnostic {
-                    code: "BA-DSC-005".to_string(),
-                    severity: DiagnosticSeverity::Error,
-                    message: format!(
-                        "Part directory '{}' declared in desc.txt is missing or contains no frame images",
-                        part.path
-                    ),
-                    file_or_part: Some(part.path.clone()),
-                    line: None,
-                    remediation: "Add frame images to the part directory or remove the unused part from desc.txt.".to_string(),
-                    blocks_export: true,
-                });
-            }
+            _ => diagnostics.push(Diagnostic::new(
+                Error,
+                "BA-DSC-005",
+                target,
+                format!("Part '{}' has no frames", part.path),
+                "Add frame images to the part, or remove the part.",
+            )),
         }
     }
 }
 
-fn validate_image_bytes(
-    bytes: &[u8],
-    entry_path: &str,
-    expected_dims: (u32, u32),
+fn diagnose_trim(
+    desc: &AnimationDescriptor,
+    part: &str,
+    text: &str,
+    frame_count: usize,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let ext = Path::new(entry_path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    if FrameFormat::from_extension(ext).is_none() {
-        diagnostics.push(Diagnostic {
-            code: "BA-FRM-002".to_string(),
-            severity: DiagnosticSeverity::Error,
-            message: format!("Unsupported frame file extension in '{entry_path}'"),
-            file_or_part: Some(entry_path.to_string()),
-            line: None,
-            remediation: "Use PNG (.png) or JPEG (.jpg) images for animation frames.".to_string(),
-            blocks_export: true,
-        });
-        return;
+    let target = format!("{part}/trim.txt");
+    let rects = parse_trim_lines(text);
+    if rects.len() != frame_count {
+        diagnostics.push(Diagnostic::new(
+            Error,
+            "BA-TRM-001",
+            Some(&target),
+            format!(
+                "Part '{part}' trim.txt has {} lines, but part contains {frame_count} frames",
+                rects.len()
+            ),
+            "Ensure trim.txt has exactly one WxH+X+Y line per frame in the part.",
+        ));
     }
-
-    match image::load_from_memory(bytes) {
-        Ok(img) => {
-            let (w, h) = img.dimensions();
-            if (w, h) != expected_dims {
-                diagnostics.push(Diagnostic {
-                    code: "BA-FRM-003".to_string(),
-                    severity: DiagnosticSeverity::Warning,
-                    message: format!(
-                        "Frame '{entry_path}' dimensions {w}x{h} do not match expected {}x{}",
-                        expected_dims.0, expected_dims.1
+    for (idx, rect) in rects.iter().enumerate() {
+        let finding = match rect {
+            None => Diagnostic::new(
+                Error,
+                "BA-TRM-001",
+                Some(&target),
+                format!("Malformed trim.txt entry on line {} in '{part}'", idx + 1),
+                "Format each trim.txt line as WxH+X+Y (e.g. 500x300+100+200).",
+            ),
+            Some(r)
+                if r.x.saturating_add(r.width) > desc.width
+                    || r.y.saturating_add(r.height) > desc.height =>
+            {
+                Diagnostic::new(
+                    Error,
+                    "BA-TRM-001",
+                    Some(&target),
+                    format!(
+                        "trim.txt line {} ({r}) in '{part}' exceeds animation bounds {}x{}",
+                        idx + 1,
+                        desc.width,
+                        desc.height
                     ),
-                    file_or_part: Some(entry_path.to_string()),
-                    line: None,
-                    remediation:
-                        "Resize the frame explicitly or update desc.txt / trim.txt dimensions."
-                            .to_string(),
-                    blocks_export: false,
-                });
+                    "Ensure X+W <= WIDTH and Y+H <= HEIGHT for every trim rectangle.",
+                )
             }
-            let color = img.color();
-            if matches!(
-                color,
-                ColorType::Rgb16 | ColorType::Rgba16 | ColorType::L16 | ColorType::La16
-            ) {
-                diagnostics.push(Diagnostic {
-                    code: "BA-FRM-005".to_string(),
-                    severity: DiagnosticSeverity::Warning,
-                    message: format!(
-                        "Frame '{entry_path}' uses 16-bit channel depth ({color:?}), which some Android boot renderers reject"
-                    ),
-                    file_or_part: Some(entry_path.to_string()),
-                    line: None,
-                    remediation: "Convert frames to 8-bit RGB or RGBA PNG.".to_string(),
-                    blocks_export: false,
-                });
+            Some(_) => continue,
+        };
+        diagnostics.push(finding.at_line(idx + 1));
+    }
+}
+
+type Size = (u32, u32);
+
+/// Per-frame problems of one part, grouped so that a wrongly sized 600-frame
+/// sequence is one finding instead of 600.
+#[derive(Default)]
+struct FrameFindings {
+    missing: Vec<String>,
+    unsupported: Vec<String>,
+    corrupt: Vec<(String, String)>,
+    deep_color: Vec<String>,
+    /// (actual, expected) dimensions -> affected frames
+    wrong_size: BTreeMap<(Size, Size), Vec<String>>,
+}
+
+impl FrameFindings {
+    fn check(&mut self, name: &str, probe: &ImageProbe, expected: Option<(u32, u32)>) {
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if FrameFormat::from_extension(ext).is_none() {
+            self.unsupported.push(name.to_string());
+            return;
+        }
+        match &probe.decoded {
+            Err(message) => self.corrupt.push((name.to_string(), message.clone())),
+            Ok((w, h, color)) => {
+                if let Some(expected) = expected.filter(|e| *e != (*w, *h)) {
+                    self.wrong_size
+                        .entry(((*w, *h), expected))
+                        .or_default()
+                        .push(name.to_string());
+                }
+                if matches!(
+                    color,
+                    ColorType::Rgb16 | ColorType::Rgba16 | ColorType::L16 | ColorType::La16
+                ) {
+                    self.deep_color.push(name.to_string());
+                }
             }
         }
-        Err(err) => {
-            diagnostics.push(Diagnostic {
-                code: "BA-FRM-001".to_string(),
-                severity: DiagnosticSeverity::Error,
-                message: format!("Corrupt or unreadable image '{entry_path}': {err}"),
-                file_or_part: Some(entry_path.to_string()),
-                line: None,
-                remediation: "Replace or re-export the corrupted frame image.".to_string(),
-                blocks_export: true,
-            });
+    }
+
+    fn report(self, part: &str, diagnostics: &mut Vec<Diagnostic>) {
+        let describe = |names: &[String]| match names {
+            [only] => format!("1 frame in '{part}' ('{only}')"),
+            _ => format!("{} frames in '{part}' (first: '{}')", names.len(), names[0]),
+        };
+        let mut push = |severity, code, message: String, fix| {
+            diagnostics.push(Diagnostic::new(severity, code, Some(part), message, fix));
+        };
+        if !self.missing.is_empty() {
+            push(
+                Error,
+                "BA-DSC-005",
+                format!("Missing on disk: {}", describe(&self.missing)),
+                "Restore the missing files, or remove these frames from the part.",
+            );
+        }
+        if !self.unsupported.is_empty() {
+            push(
+                Error,
+                "BA-FRM-002",
+                format!("Not PNG or JPEG: {}", describe(&self.unsupported)),
+                "Use PNG (.png) or JPEG (.jpg) images for animation frames.",
+            );
+        }
+        for (name, message) in &self.corrupt {
+            push(
+                Error,
+                "BA-FRM-001",
+                format!("Corrupt or unreadable image '{name}': {message}"),
+                "Replace or re-export the corrupted frame image.",
+            );
+        }
+        for (((w, h), (ew, eh)), names) in &self.wrong_size {
+            push(
+                Warning,
+                "BA-FRM-003",
+                format!(
+                    "Size {w}x{h} instead of {ew}x{eh}: {}. Android stretches frames to fit",
+                    describe(names)
+                ),
+                "Match the animation size to the frames, or resize the frames when building.",
+            );
+        }
+        if !self.deep_color.is_empty() {
+            push(
+                Warning,
+                "BA-FRM-005",
+                format!(
+                    "16-bit colour, which some Android boot renderers reject: {}",
+                    describe(&self.deep_color)
+                ),
+                "Convert frames to 8-bit RGB or RGBA PNG.",
+            );
         }
     }
 }
 
-fn compute_performance_summary(
-    inspection: &ArchiveInspection,
+fn summarize_performance(
+    desc: Option<&AnimationDescriptor>,
+    per_part_frames: BTreeMap<String, usize>,
     total_image_bytes: u64,
+    archive_size_bytes: u64,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> PerformanceSummary {
-    let total_frames: usize = inspection.part_frame_counts.values().sum();
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let total_frames: usize = per_part_frames.values().sum();
     let mut has_infinite_loop = false;
-    let mut finite_frames_total: u64 = 0;
-    let mut fps = 30u32;
+    let mut finite_ticks: u64 = 0;
+    let mut looping_frames: u64 = 0;
+    let mut fps = 30;
 
-    if let Some(desc) = &inspection.parsed_descriptor {
+    if let Some(desc) = desc {
         fps = desc.fps.max(1);
-        for part in &desc.parts {
-            let part_frames = *inspection.part_frame_counts.get(&part.path).unwrap_or(&0) as u64;
+        for part in desc.parts.iter().filter(|p| !p.is_system()) {
+            let frames = *per_part_frames.get(&part.path).unwrap_or(&0) as u64;
+            if part.repeat != RepeatCount::Finite(1) {
+                looping_frames += frames;
+            }
             match part.repeat {
-                RepeatCount::Infinite => {
-                    has_infinite_loop = true;
-                }
+                RepeatCount::Infinite => has_infinite_loop = true,
                 RepeatCount::Finite(n) => {
-                    finite_frames_total = finite_frames_total.saturating_add(
-                        (part_frames.saturating_add(part.pause_frames as u64))
-                            .saturating_mul(n as u64),
-                    );
+                    let ticks = frames.saturating_add(part.pause_frames as u64);
+                    finite_ticks = finite_ticks.saturating_add(ticks.saturating_mul(n as u64));
                 }
             }
         }
-        if desc.width * desc.height > 3840 * 2160 {
-            diagnostics.push(Diagnostic {
-                code: "BA-PRF-001".to_string(),
-                severity: DiagnosticSeverity::Info,
-                message: format!(
-                    "Resolution {}x{} exceeds 4K UHD and may exhaust boot surface memory",
-                    desc.width, desc.height
+        let pixels = desc.width as u64 * desc.height as u64;
+        if pixels > 3840 * 2160 {
+            diagnostics.push(
+                Diagnostic::new(
+                    Info,
+                    "BA-PRF-001",
+                    Some("desc.txt"),
+                    format!(
+                        "Resolution {}x{} exceeds 4K UHD and may exhaust boot surface memory",
+                        desc.width, desc.height
+                    ),
+                    "Consider matching the target device panel resolution.",
+                )
+                .at_line(1),
+            );
+        }
+        // Android keeps every frame of a repeating part as an uncompressed texture.
+        let texture_bytes = pixels.saturating_mul(4).saturating_mul(looping_frames);
+        if texture_bytes > GIB {
+            diagnostics.push(Diagnostic::new(
+                Info,
+                "BA-PRF-002",
+                None,
+                format!(
+                    "Repeating parts need up to {:.1} GiB of graphics memory while looping",
+                    texture_bytes as f64 / GIB as f64
                 ),
-                file_or_part: Some("desc.txt".to_string()),
-                line: Some(1),
-                remediation: "Consider matching the target device panel resolution.".to_string(),
-                blocks_export: false,
-            });
+                "Shorten the loop, lower the resolution, or generate trim.txt.",
+            ));
         }
     }
 
     if total_image_bytes > 100 * 1024 * 1024 {
-        diagnostics.push(Diagnostic {
-            code: "BA-PRF-001".to_string(),
-            severity: DiagnosticSeverity::Info,
-            message: format!(
-                "Animation image payload is large ({:.1} MiB across {} frames)",
-                total_image_bytes as f64 / (1024.0 * 1024.0),
-                total_frames
+        diagnostics.push(Diagnostic::new(
+            Info,
+            "BA-PRF-001",
+            None,
+            format!(
+                "Animation image payload is large ({:.1} MiB across {total_frames} frames)",
+                total_image_bytes as f64 / (1024.0 * 1024.0)
             ),
-            file_or_part: None,
-            line: None,
-            remediation:
-                "Consider lossless PNG optimization or trim.txt if boot playback stutters."
-                    .to_string(),
-            blocks_export: false,
-        });
+            "Consider lossless PNG optimization or trim.txt if boot playback stutters.",
+        ));
     }
-
-    let finite_duration_seconds = if has_infinite_loop {
-        None
-    } else {
-        Some(finite_frames_total as f64 / fps as f64)
-    };
 
     PerformanceSummary {
         total_frames,
         total_image_bytes,
-        archive_size_bytes: inspection.archive_size_bytes,
-        per_part_frames: inspection.part_frame_counts.clone(),
-        finite_duration_seconds,
+        archive_size_bytes,
+        per_part_frames,
+        finite_duration_seconds: (!has_infinite_loop).then(|| finite_ticks as f64 / fps as f64),
         has_infinite_loop,
     }
 }
 
-fn parse_trim_lines(text: &str) -> Vec<Option<TrimRect>> {
+pub(crate) fn parse_trim_lines(text: &str) -> Vec<Option<TrimRect>> {
     text.lines()
         .filter(|l| !l.trim().is_empty())
         .map(TrimRect::parse_line)
@@ -911,7 +1114,7 @@ mod tests {
         let entries = vec![
             ArchiveBuildEntry {
                 archive_path: "desc.txt".to_string(),
-                bytes: b"64 64 30 p\np 1 5 part0 #000000 c -12\n".to_vec(),
+                bytes: b"64 64 30 1\np 1 5 part0 #000000 c -12\n".to_vec(),
             },
             ArchiveBuildEntry {
                 archive_path: "clock_font.png".to_string(),
@@ -939,7 +1142,7 @@ mod tests {
         let bad_entries = vec![
             ArchiveBuildEntry {
                 archive_path: "desc.txt".to_string(),
-                bytes: b"64 64 30 p\np 1 0 part0\np 1 0 part1\n".to_vec(),
+                bytes: b"64 64 30 1\np 1 0 part0\np 1 0 part1\n".to_vec(),
             },
             ArchiveBuildEntry {
                 archive_path: "part0/trim.txt".to_string(),
@@ -961,5 +1164,123 @@ mod tests {
         assert!(codes.contains(&"BA-TRM-001"));
         assert!(codes.contains(&"BA-DSC-005"));
         assert!(codes.contains(&"BA-DSC-006"));
+    }
+
+    fn zip_of(entries: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boot.zip");
+        let entries: Vec<ArchiveBuildEntry> = entries
+            .iter()
+            .map(|(name, bytes)| ArchiveBuildEntry {
+                archive_path: name.to_string(),
+                bytes: bytes.clone(),
+            })
+            .collect();
+        write_stored_bootanimation_zip(&entries, &path).unwrap();
+        (dir, path)
+    }
+
+    fn codes(report: &ValidationReport) -> Vec<&str> {
+        report.diagnostics.iter().map(|d| d.code.as_str()).collect()
+    }
+
+    #[test]
+    fn binary_descriptor_is_invalid() {
+        let (_dir, path) = zip_of(&[("desc.txt", vec![0xff, 0x00, 0xfe])]);
+        let report = validate_archive_file(&path).unwrap();
+        assert_eq!(report.outcome, ValidationOutcome::Invalid);
+        assert!(codes(&report).contains(&"BA-DSC-001"));
+    }
+
+    #[test]
+    fn missing_trailing_newline_is_reported_because_android_drops_the_line() {
+        let png = encode_solid_png(8, 8, [1, 2, 3, 255]).unwrap();
+        let (_dir, path) = zip_of(&[
+            ("desc.txt", b"8 8 30\np 1 0 part0".to_vec()),
+            ("part0/0.png", png),
+        ]);
+        let report = validate_archive_file(&path).unwrap();
+        assert_eq!(report.outcome, ValidationOutcome::Invalid);
+        assert!(codes(&report).contains(&"BA-DSC-008"));
+    }
+
+    #[test]
+    fn nested_and_repeated_part_directories_validate() {
+        let png = encode_solid_png(8, 8, [1, 2, 3, 255]).unwrap();
+        let (_dir, path) = zip_of(&[
+            ("desc.txt", b"8 8 30\np 1 0 a/b\nc 1 0 a/b\n".to_vec()),
+            ("a/b/0.png", png),
+        ]);
+        let report = validate_archive_file(&path).unwrap();
+        assert_eq!(report.outcome, ValidationOutcome::Valid, "{report:?}");
+        assert_eq!(report.performance.finite_duration_seconds, Some(2.0 / 30.0));
+    }
+
+    #[test]
+    fn unknown_directives_do_not_invalidate_a_finished_archive() {
+        let png = encode_solid_png(8, 8, [1, 2, 3, 255]).unwrap();
+        let (_dir, path) = zip_of(&[
+            ("desc.txt", b"8 8 30\np 1 0 a\nvendor_thing x\n".to_vec()),
+            ("a/0.png", png),
+        ]);
+        let report = validate_archive_file(&path).unwrap();
+        assert_eq!(report.outcome, ValidationOutcome::ValidWithWarnings);
+    }
+
+    #[test]
+    fn wrong_sizes_are_grouped_into_one_finding() {
+        let png = encode_solid_png(4, 4, [1, 2, 3, 255]).unwrap();
+        let names: Vec<String> = (0..70).map(|i| format!("a/{i:05}.png")).collect();
+        let mut entries = vec![("desc.txt", b"8 8 30\np 1 0 a\n".to_vec())];
+        entries.extend(names.iter().map(|n| (n.as_str(), png.clone())));
+        let (_dir, path) = zip_of(&entries);
+        let report = validate_archive_file(&path).unwrap();
+        assert_eq!(codes(&report), vec!["BA-FRM-003"]);
+        assert!(report.diagnostics[0].message.contains("70 frames"));
+    }
+
+    #[test]
+    fn trim_lines_pair_with_sorted_frames_not_archive_order() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boot.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&path).unwrap());
+        let opts =
+            zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let big = encode_solid_png(8, 8, [1, 2, 3, 255]).unwrap();
+        let small = encode_solid_png(2, 2, [1, 2, 3, 255]).unwrap();
+        for (name, bytes) in [
+            ("desc.txt", b"8 8 30\np 1 0 a\n".as_slice()),
+            ("a/trim.txt", b"8x8+0+0\n2x2+1+1\n".as_slice()),
+            ("a/1.png", &small),
+            ("a/0.png", &big),
+        ] {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+        // Only the storage order is worth a note; the sizes match their lines.
+        let report = validate_archive_file(&path).unwrap();
+        assert_eq!(codes(&report), vec!["BA-ARC-005"]);
+    }
+
+    #[test]
+    fn cache_notices_changed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, encode_solid_png(4, 4, [0, 0, 0, 255]).unwrap()).unwrap();
+        let paths = HashSet::from([file.clone()]);
+        let mut cache = ValidationCache::default();
+        let first = cache.probe_files(&paths)[&file].clone().unwrap();
+        assert!(first.decoded.is_ok());
+        assert_eq!(cache.probe_files(&paths)[&file].as_ref(), Some(&first));
+        std::fs::write(&file, b"broken").unwrap();
+        assert!(cache.probe_files(&paths)[&file]
+            .as_ref()
+            .unwrap()
+            .decoded
+            .is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(cache.probe_files(&paths)[&file].is_none());
     }
 }

@@ -1,90 +1,362 @@
 /*
- * BootAnimix Studio base layer.
+ * BootAnimix Studio design tokens and shared controls.
  *
- * Colour, type, spacing and focus rings come from the Carbon Design System
- * (Gray 100 theme, loaded from `carbon-components-svelte/css/all.css`). This
- * file only sets the document frame and the few brand accents the product
- * owns: the logo gradient and the app shell surfaces.
+ * The interface is neutral so frames keep their true colours. Colour means
+ * something: the logo gradient marks playback and progress, part colours
+ * identify parts, and red, amber and green report problems.
  */
 
 :root {
-  --brand-red: #fa4d56;
-  --brand-pink: #ee5396;
-  --brand-purple: #a56eff;
-  --brand-blue: #78a9ff;
-  --brand-gradient: linear-gradient(135deg, #fa4d56 0%, #ee5396 36%, #a56eff 68%, #78a9ff 100%);
+  color-scheme: dark;
 
-  --studio-surface: var(--cds-ui-background, #161616);
-  --studio-surface-raised: var(--cds-ui-01, #262626);
-  --studio-surface-inset: #1c1c1c;
-  --studio-border: var(--cds-ui-03, #393939);
-  --studio-divider: #2a2a2a;
+  --bg: #0d0d0f;
+  --surface: #151518;
+  --raised: #1e1e22;
+  --hover: #29292f;
+  --line: #2a2a30;
+  --line-strong: #45454e;
+  --text: #f3f3f5;
+  --text-soft: #c3c3cb;
+  --text-muted: #9a9aa6;
 
-  --font-sans: 'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif;
-  --font-mono: 'IBM Plex Mono', Menlo, 'DejaVu Sans Mono', monospace;
+  --accent: #a9c8f5;
+  --accent-soft: rgb(169 200 245 / 14%);
+  --error: #ff7b82;
+  --warning: #f1c057;
+  --success: #6fd69a;
+  --gradient: linear-gradient(90deg, #ff1f36, #d62fc0 38%, #7a55f5 68%, #a9c8f5);
+
+  --radius: 8px;
+  --radius-small: 5px;
+  --sans: 'IBM Plex Sans', system-ui, sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 html,
 body,
 #app {
-  width: 100%;
   height: 100%;
+  margin: 0;
   overflow: hidden;
 }
 
 body {
-  background: var(--studio-surface);
-  color: var(--cds-text-01, #f4f4f4);
-  font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.4;
-  letter-spacing: 0.16px;
-  -moz-osx-font-smoothing: grayscale;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--sans);
   -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
 }
 
-#app {
-  display: flex;
-  min-width: 0;
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+figure {
+  margin: 0;
+  padding: 0;
 }
 
-.mono {
-  font-family: var(--font-mono);
-  font-feature-settings: 'tnum' 1;
+ul,
+ol {
+  list-style: none;
 }
 
-.muted {
-  color: var(--cds-text-05, #8d8d8d);
+h2 {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  border: 0;
+  padding: 0;
+  background: none;
+  text-align: inherit;
+}
+
+svg {
+  flex: none;
+  fill: currentColor;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: #525252 transparent;
+  scrollbar-color: var(--line-strong) transparent;
 }
 
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+.muted {
+  color: var(--text-muted);
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
+.mono {
+  font-family: var(--mono);
 }
 
-::-webkit-scrollbar-thumb {
-  background: #525252;
+.num {
+  font-variant-numeric: tabular-nums;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: #6f6f6f;
+.truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* Carbon's default button label casing is already sentence case; keep the
-   compact studio toolbar from inheriting the fluid form margins. */
-.bx--btn {
-  max-width: none;
+.selectable {
+  user-select: text;
+  cursor: text;
 }
 
-.bx--form-item {
-  margin-bottom: 0;
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------- buttons */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: var(--radius-small);
+  background: var(--raised);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 120ms;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.btn.primary {
+  background: var(--text);
+  color: #111113;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: #fff;
+}
+
+.btn.quiet {
+  background: none;
+  color: var(--text-soft);
+}
+
+.btn.quiet:hover:not(:disabled) {
+  background: var(--raised);
+  color: var(--text);
+}
+
+.btn.icon {
+  width: 32px;
+  padding: 0;
+}
+
+.btn.small {
+  height: 26px;
+  padding: 0 9px;
+}
+
+.btn.small.icon {
+  width: 26px;
+  padding: 0;
+}
+
+.btn[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.btn:disabled {
+  opacity: 0.38;
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgb(0 0 0 / 25%);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: spin 700ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* ------------------------------------------------------------------ forms */
+
+.field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  align-content: start;
+}
+
+.field > label,
+.field > .label {
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.field > .hint {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+input:is([type='text'], [type='number']),
+select {
+  width: 100%;
+  height: 32px;
+  min-width: 0;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--bg);
+}
+
+input[type='number'] {
+  appearance: textfield;
+  font-variant-numeric: tabular-nums;
+}
+
+input::-webkit-inner-spin-button {
+  display: none;
+}
+
+input:is([type='text'], [type='number']):hover,
+select:hover {
+  border-color: var(--line-strong);
+}
+
+input:is([type='text'], [type='number']):focus,
+select:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+input[type='color'] {
+  width: 44px;
+  height: 32px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--bg);
+}
+
+input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+input:disabled,
+select:disabled {
+  opacity: 0.45;
+}
+
+.switch {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 12px;
+  align-items: center;
+}
+
+.switch .hint {
+  grid-column: 1;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.switch input {
+  appearance: none;
+  grid-area: 1 / 2 / span 2;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border-radius: 10px;
+  background: var(--line-strong);
+  transition: background 120ms;
+}
+
+.switch input::before {
+  content: '';
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin: 3px;
+  border-radius: 50%;
+  background: var(--text);
+  transition: transform 120ms;
+}
+
+.switch input:checked {
+  background: var(--accent);
+}
+
+.switch input:checked::before {
+  background: #111113;
+  transform: translateX(14px);
+}
+
+kbd {
+  display: inline-block;
+  min-width: 20px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  color: var(--text-soft);
+  font: 11px/1.5 var(--sans);
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

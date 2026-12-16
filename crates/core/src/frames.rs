@@ -1,6 +1,6 @@
 use crate::error::CoreError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -26,6 +26,10 @@ impl FrameFormat {
         }
     }
 }
+
+/// Irrelevant once frames have been imported, because they are renumbered.
+pub(crate) const PADDING_WARNING: &str =
+    "frame numbers have different lengths, so some ZIP readers sort them wrongly";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderedFrame {
@@ -61,8 +65,8 @@ where
     let mut exact_seen: HashSet<String> = HashSet::new();
 
     for raw in names {
-        let name = raw.as_ref().trim();
-        if name.is_empty() {
+        let name = raw.as_ref();
+        if name.trim().is_empty() {
             continue;
         }
         let path = Path::new(name);
@@ -100,7 +104,7 @@ where
             .and_then(|s| s.to_str())
             .ok_or_else(|| CoreError::FrameOrder(format!("invalid stem in '{file_name}'")))?;
 
-        let (prefix, numeric_index, digit_width) = split_stem_number(stem)?;
+        let (prefix, numeric_index, digit_width) = split_stem_number(stem);
 
         parsed_items.push(OrderedFrame {
             source_name: name.to_string(),
@@ -143,12 +147,18 @@ where
     });
 
     let mut warnings = Vec::new();
-    let prefixes: HashSet<&str> = parsed_items.iter().map(|f| f.prefix.as_str()).collect();
+    let prefixes: BTreeSet<&str> = parsed_items.iter().map(|f| f.prefix.as_str()).collect();
     let mixed_prefixes = prefixes.len() > 1;
     if mixed_prefixes {
         warnings.push(format!(
-            "sequence mixes multiple filename prefixes: {:?}",
+            "frames use {} different names ({}); check that they are in the right order",
+            prefixes.len(),
             prefixes
+                .iter()
+                .take(3)
+                .map(|p| format!("'{p}…'"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
 
@@ -159,17 +169,14 @@ where
         .collect();
     let inconsistent_padding = widths.len() > 1;
     if inconsistent_padding {
-        warnings.push(
-            "frames use inconsistent zero-padding widths; unpadded names can sort wrong in raw ZIP readers"
-                .to_string(),
-        );
+        warnings.push(PADDING_WARNING.to_string());
     }
 
     let mut has_numbering_gaps = false;
     for pair in parsed_items.windows(2) {
         if pair[0].prefix == pair[1].prefix {
             if let (Some(a), Some(b)) = (pair[0].numeric_index, pair[1].numeric_index) {
-                if b > a + 1 {
+                if b.saturating_sub(a) > 1 {
                     has_numbering_gaps = true;
                 }
             }
@@ -188,17 +195,40 @@ where
     })
 }
 
+/// Whether a file name looks like an animation frame.
+///
+/// Hidden files are skipped: macOS leaves `._frame.png` resource forks next to
+/// every real frame on non-HFS volumes, and those are not images.
+pub fn is_frame_file_name(name: &str) -> bool {
+    !name.starts_with('.')
+        && Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| FrameFormat::from_extension(e).is_some())
+}
+
+/// Order strings the way people read them: `part2` before `part10`.
+pub(crate) fn natural_key(name: &str) -> (String, u64, String) {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let (prefix, number, _) = split_stem_number(stem);
+    (
+        prefix.to_lowercase(),
+        number.unwrap_or(u64::MAX),
+        name.to_string(),
+    )
+}
+
 /// Scan a directory on disk and return deterministically ordered frame paths.
 pub fn scan_directory_frames(dir: &Path) -> Result<(Vec<PathBuf>, FrameSequenceReport), CoreError> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_type()?.is_file() {
-            if let Some(name) = entry.file_name().to_str() {
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-                    names.push(name.to_string());
-                }
+            if let Some(name) = entry.file_name().to_str().filter(|n| is_frame_file_name(n)) {
+                names.push(name.to_string());
             }
         }
     }
@@ -221,7 +251,12 @@ pub fn normalized_frame_name(index: usize, total_frames: usize, format: FrameFor
     )
 }
 
-fn split_stem_number(stem: &str) -> Result<(String, Option<u64>, usize), CoreError> {
+fn split_stem_number(stem: &str) -> (String, Option<u64>, usize) {
+    // Windows numbers renamed files as `shot (1).png`.
+    let stem = stem
+        .strip_suffix(')')
+        .filter(|inner| inner.ends_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(stem);
     let digit_start = stem
         .char_indices()
         .rev()
@@ -233,18 +268,29 @@ fn split_stem_number(stem: &str) -> Result<(String, Option<u64>, usize), CoreErr
         Some(idx) => {
             let prefix = stem[..idx].to_string();
             let digits_str = &stem[idx..];
-            let num = digits_str
-                .parse::<u64>()
-                .map_err(|_| CoreError::FrameOrder(format!("frame number overflow in '{stem}'")))?;
-            Ok((prefix, Some(num), digits_str.len()))
+            match digits_str.parse::<u64>() {
+                Ok(num) => (prefix, Some(num), digits_str.len()),
+                // Longer than any frame counter (hashes, long timestamps):
+                // treat the whole stem as an opaque name.
+                Err(_) => (stem.to_string(), None, 0),
+            }
         }
-        None => Ok((stem.to_string(), None, 0)),
+        None => (stem.to_string(), None, 0),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn understands_names_numbered_by_windows() {
+        let names = ["shot (10).png", "shot (2).png", "shot (1).png"];
+        let report = order_frame_names(names).unwrap();
+        let ordered: Vec<_> = report.frames.iter().map(|f| &f.source_name).collect();
+        assert_eq!(ordered, ["shot (1).png", "shot (2).png", "shot (10).png"]);
+        assert!(!report.mixed_prefixes);
+    }
 
     #[test]
     fn orders_frames_numerically_independent_of_input_order() {
@@ -265,6 +311,26 @@ mod tests {
         let input = vec!["001.png", "01.png"];
         let err = order_frame_names(input).unwrap_err();
         assert!(err.to_string().contains("duplicate logical frame index"));
+    }
+
+    #[test]
+    fn oversized_numbers_are_names_not_errors() {
+        let report = order_frame_names(["9999999999999999999999.png", "1.png"]).unwrap();
+        assert_eq!(report.frames[0].source_name, "1.png");
+        assert_eq!(report.frames[1].numeric_index, None);
+        // Adjacent to the integer limit must not overflow gap detection.
+        order_frame_names(["18446744073709551615.png", "1.png"]).unwrap();
+    }
+
+    #[test]
+    fn warnings_are_deterministic_and_hidden_files_are_skipped() {
+        let first = order_frame_names(["b_1.png", "a_1.png", "c_1.png"]).unwrap();
+        for _ in 0..8 {
+            let again = order_frame_names(["c_1.png", "b_1.png", "a_1.png"]).unwrap();
+            assert_eq!(first.warnings, again.warnings);
+        }
+        assert!(!is_frame_file_name("._00000.png"));
+        assert!(is_frame_file_name("00000.PNG"));
     }
 
     #[test]

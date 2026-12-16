@@ -78,6 +78,8 @@ fn parses_and_roundtrips_clock_coordinates_and_dynamic_colors() {
                 RgbColor::new(0xDE, 0xF0, 0x11),
                 RgbColor::new(0x22, 0x33, 0x44),
             ],
+            transition_start: None,
+            transition_end: None,
         }),
         parts: vec![
             PartDeclaration {

@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   rust:
     name: Rust Core, CLI, TUI & GUI Backend
@@ -18,12 +25,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run unit, integration, and property tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   frontend:
     name: Svelte + TypeScript GUI Frontend
@@ -75,6 +83,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/gui/src-tauri -> target
+
       - name: Install frontend dependencies
         run: npm ci
         working-directory: apps/gui
@@ -84,7 +96,7 @@ jobs:
         working-directory: apps/gui/src-tauri
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: apps/gui/src-tauri
 
       - name: Build the desktop app
