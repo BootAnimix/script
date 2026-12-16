@@ -1,6 +1,6 @@
 # Changelog
 
-## [4.0.0] - Unreleased
+## [4.0.0] - 2026-12-16
 
 The Studio was rebuilt around real previews and a guided tour, and the whole suite was checked against AOSP's `BootAnimation.cpp`.
 
