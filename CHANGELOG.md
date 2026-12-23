@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [4.1.0] - 2026-12-23
 
 ### Added
 - **Samsung phones:** export a module with the `.qmg` files that they play instead of `bootanimation.zip`: the intro, the loop, and, if you like, a part for switching off. The export shows what the phone will play and lists everything that it cannot show. It is in the Studio's export dialog, `bootanimix export samsung`, and `:samsung` in the terminal workspace. We have not tried the result on a phone yet.
