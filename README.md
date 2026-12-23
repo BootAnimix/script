@@ -1,6 +1,6 @@
 # BootAnimix
 
-Make Android boot animations on your computer: import frames, a video, or an existing `bootanimation.zip`, see exactly how a phone will play it, and export a file that has been checked before you flash it.
+Make Android boot animations on your computer: import frames, a video, or an existing `bootanimation.zip`, see exactly how a phone will play it, and export a file that has been checked before you flash it. Samsung phones, which use a format of their own, are covered as well.
 
 ![BootAnimix Studio with the sample project open: parts on the left, the phone preview in the middle, settings on the right](docs/images/studio.png)
 
@@ -44,6 +44,7 @@ bootanimix import ./frames --output ./my_project --fps 30   # or a video, a zip,
 bootanimix validate ./my_project
 bootanimix build ./my_project --output bootanimation.zip
 bootanimix export magisk ./my_project --output module.zip
+bootanimix export samsung ./my_project --output samsung.zip # for Samsung phones
 ```
 
 The [user guide](docs/user-guide.md) covers the rest, including what to do when an animation does not show up on the phone.
@@ -54,11 +55,12 @@ The [user guide](docs/user-guide.md) covers the rest, including what to do when 
 - **Your files stay yours.** Frames are copied into the project and never modified. Resizing, format conversion, and cropping happen during export, and only if you ask.
 - **A faithful preview.** Loops, holds, fades, trimmed frames, and the moment boot finishes follow the logic of AOSP's `BootAnimation.cpp`. What the preview cannot show is listed under *Checks*.
 - **The documented format.** Part types `p`, `c`, and `f`, `$SYSTEM`, backgrounds, clocks, `dynamic_colors`, progress, `trim.txt`, and `audio.wav`. See the [support matrix](docs/format-support.md).
+- **Samsung phones.** They ignore `bootanimation.zip`, so the same project can also become a module with their `.qmg` files. Existing `.qmg` files can be imported and edited.
 
 ## Limits
 
 - Installing a boot animation needs a rooted phone or a custom ROM.
-- Samsung phones use a different format (`.qmg`) and ignore `bootanimation.zip`.
+- Samsung has never documented its `.qmg` format. We checked our understanding against [Samsung's own files](docs/qmg-format.md), but have not tried an exported one on a phone.
 - Manufacturers change Android's boot animation player. A validated file follows the documented format, but only the phone itself proves that it plays. See [compatibility notes](docs/compatibility.md).
 - Importing videos and exporting previews as video need [FFmpeg](https://ffmpeg.org) on your `PATH`. Nothing else does.
 
@@ -81,4 +83,4 @@ Contributors, human or not, should read [AGENTS.md](AGENTS.md) first. The [archi
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Data from another project has its own [notice](THIRD-PARTY.md).

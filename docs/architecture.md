@@ -30,12 +30,14 @@ The manifest refers to assets by relative path, so a project can be moved. Editi
 | :--- | :--- |
 | `model`, `descriptor` | Typed `desc.txt`, parser, deterministic writer, and lints for lines that a device would read differently than a person |
 | `frames` | Natural ordering (`f2` before `f10`), and zero-padded output names |
-| `archive` | Safe ZIP reading, and writing of verified `ZIP_STORED` archives. Rejects traversal, oversized entries, and names that differ only in case |
+| `archive` | Safe ZIP reading, telling animations and modules apart, and writing of verified `ZIP_STORED` archives. Rejects traversal, oversized entries, and names that differ only in case |
 | `manifest` | The project file: versioning, atomic saving, path checks |
-| `import` | Folders, part folders, unpacked animations, archives, Magisk modules, videos. Everything is staged and swapped in at the end, so a failed import changes nothing |
+| `import` | Folders, part folders, unpacked animations, archives, modules, videos, Samsung files. Everything is staged and swapped in at the end, so a failed import changes nothing |
 | `transform` | Per-frame work during export: resize, trim, flatten, convert, lossless PNG |
 | `pipeline`, `magisk` | Build `bootanimation.zip`, wrap it in a module, verify both layers |
-| `validator` | Diagnostics with stable codes. `ValidationCache` remembers decoded headers by file size and time, so checking after every edit stays fast |
+| `qmg` | Samsung's file format, frame by frame: a reader that trusts nothing, and a writer that decodes and compares every frame. Described in [The QMG format](qmg-format.md) |
+| `samsung` | Which frames go into which of the three files that Samsung phones play, and the module with its installer |
+| `validator` | Diagnostics with stable codes, for projects, archives, modules, and `.qmg` files. `ValidationCache` remembers decoded headers by file size and time, so checking after every edit stays fast |
 | `playback` | The frame-by-frame schedule, a port of the logic in `BootAnimation.cpp`, and video export |
 | `editor` | Undo and redo over manifest snapshots, with labels and a saved marker |
 | `sample` | Generates the sample project |

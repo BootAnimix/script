@@ -6,10 +6,11 @@
 
 use bootanimix_core::{
     add_frames_to_part, build_playback_schedule, build_project_to_archive, create_sample_project,
-    detect_ffmpeg, export_magisk_module, export_preview_video_with_ffmpeg, holds_project,
-    import_to_project, is_frame_file_name, set_part_audio, validate_project_cached,
-    AnimationDescriptor, BuildReport, CoreError, EditableProjectSession, FfmpegInfo, ImportOptions,
-    MagiskExportReport, MagiskExportSettings, PlaybackSchedule, ProjectManifest, ScheduleOptions,
+    detect_ffmpeg, export_magisk_module, export_preview_video_with_ffmpeg, export_samsung_module,
+    holds_project, import_to_project, is_frame_file_name, plan_samsung_export, set_part_audio,
+    validate_project_cached, AnimationDescriptor, BuildReport, CoreError, EditableProjectSession,
+    FfmpegInfo, ImportOptions, MagiskExportReport, MagiskExportSettings, PlaybackSchedule,
+    ProjectManifest, SamsungExportReport, SamsungExportSettings, SamsungPlan, ScheduleOptions,
     SourceKind, TransformSettings, ValidationCache, ValidationReport, CURRENT_SCHEMA_VERSION,
     MANIFEST_FILE_NAME,
 };
@@ -75,6 +76,7 @@ pub enum SourceInfo {
 pub enum ExportKind {
     Bootanimation,
     Magisk,
+    Samsung,
     Video,
 }
 
@@ -83,6 +85,7 @@ pub enum ExportKind {
 pub enum ExportResult {
     Bootanimation { report: BuildReport },
     Magisk { report: MagiskExportReport },
+    Samsung { report: SamsungExportReport },
     Video { output_path: String, seconds: f64 },
 }
 
@@ -124,6 +127,7 @@ fn blank_session() -> Session {
             parts: Vec::new(),
             transforms: TransformSettings::default(),
             magisk: MagiskExportSettings::default(),
+            samsung: SamsungExportSettings::default(),
             source_archive: None,
             import_warnings: Vec::new(),
         }),
@@ -137,7 +141,8 @@ fn message(err: CoreError) -> String {
         | CoreError::FrameOrder(text)
         | CoreError::Manifest(text)
         | CoreError::Archive(text)
-        | CoreError::Pipeline(text) => text,
+        | CoreError::Pipeline(text)
+        | CoreError::Qmg(text) => text,
         other => other.to_string(),
     }
 }
@@ -398,9 +403,22 @@ impl Studio {
         let name = match kind {
             ExportKind::Bootanimation => "bootanimation.zip".to_string(),
             ExportKind::Magisk => format!("{}.zip", manifest.magisk.module_id.trim()),
+            ExportKind::Samsung => format!("{}-samsung.zip", manifest.magisk.module_id.trim()),
             ExportKind::Video => "preview.mp4".to_string(),
         };
         Ok(dir.join("dist").join(name).display().to_string())
+    }
+
+    /// What a Samsung phone would show with settings that are not stored yet.
+    pub fn plan_samsung(
+        &self,
+        samsung: SamsungExportSettings,
+        transforms: TransformSettings,
+    ) -> Result<SamsungPlan, String> {
+        let (mut manifest, _) = self.open_files()?;
+        manifest.samsung = samsung;
+        manifest.transforms = transforms;
+        plan_samsung_export(&manifest).map_err(message)
     }
 
     /// Export the current state of the project, including unsaved edits.
@@ -416,6 +434,8 @@ impl Studio {
                 .map(|report| ExportResult::Bootanimation { report }),
             ExportKind::Magisk => export_magisk_module(&manifest, &dir, &output)
                 .map(|report| ExportResult::Magisk { report }),
+            ExportKind::Samsung => export_samsung_module(&manifest, &dir, &output)
+                .map(|report| ExportResult::Samsung { report }),
             ExportKind::Video => {
                 let options = PreviewOptions::default().schedule_options();
                 export_preview_video_with_ffmpeg(&manifest, &dir, &output, options, None).map(
@@ -628,10 +648,36 @@ mod tests {
     }
 
     #[test]
+    fn a_samsung_plan_shows_choices_before_they_are_stored() {
+        let (_dir, studio, snapshot) = sample();
+        let mut settings = snapshot.manifest.samsung.clone();
+        let transforms = snapshot.manifest.transforms.clone();
+        let plan = studio.plan_samsung(settings.clone(), transforms.clone());
+        assert_eq!(plan.unwrap().clips.len(), 2);
+
+        settings.fps = 24;
+        settings.shutdown_part = Some("part2".to_string());
+        let plan = studio.plan_samsung(settings.clone(), transforms.clone());
+        let plan = plan.unwrap();
+        assert_eq!((plan.fps, plan.clips.len()), (24, 3));
+        assert!(!plan.notes.iter().any(|note| note.contains("Left out")));
+        let manifest = studio.snapshot(ALL).unwrap().manifest;
+        assert_eq!(manifest.samsung, snapshot.manifest.samsung, "still a draft");
+
+        settings.fps = 0;
+        let problem = studio.plan_samsung(settings, transforms).unwrap_err();
+        assert!(problem.starts_with("Choose between"), "{problem}");
+    }
+
+    #[test]
     fn exports_land_inside_the_project_by_default() {
         let (_dir, studio, snapshot) = sample();
         assert_eq!(snapshot.validation.outcome, ValidationOutcome::Valid);
-        for kind in [ExportKind::Bootanimation, ExportKind::Magisk] {
+        for kind in [
+            ExportKind::Bootanimation,
+            ExportKind::Magisk,
+            ExportKind::Samsung,
+        ] {
             let output = PathBuf::from(studio.suggest_output(kind).unwrap());
             studio.export(kind, &output).unwrap();
             assert!(output.is_file());

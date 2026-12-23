@@ -85,6 +85,13 @@ export interface MagiskExportSettings {
   target_path: string;
 }
 
+export interface SamsungExportSettings {
+  fps: number;
+  smooth_gradients: boolean;
+  /** `null` keeps the phone's own animation. */
+  shutdown_part: string | null;
+}
+
 export interface ProjectManifest {
   schema_version: number;
   name: string;
@@ -93,6 +100,7 @@ export interface ProjectManifest {
   parts: ProjectPart[];
   transforms: TransformSettings;
   magisk: MagiskExportSettings;
+  samsung: SamsungExportSettings;
   source_archive: string | null;
   import_warnings: string[];
 }
@@ -162,7 +170,7 @@ export interface WorkspaceSnapshot {
   dirty: boolean;
 }
 
-export type SourceKind = 'folder' | 'archive' | 'video';
+export type SourceKind = 'folder' | 'archive' | 'video' | 'samsung';
 
 export type SourceInfo =
   | { kind: 'project'; path: string }
@@ -182,7 +190,7 @@ export interface ImportOptions {
   existing: 'refuse' | 'replace';
 }
 
-export type ExportKind = 'bootanimation' | 'magisk' | 'video';
+export type ExportKind = 'bootanimation' | 'magisk' | 'samsung' | 'video';
 
 export interface BuildReport {
   output_path: string;
@@ -198,6 +206,24 @@ export interface BuildReport {
   validation: ValidationReport;
 }
 
+export interface SamsungPlan {
+  width: number;
+  height: number;
+  fps: number;
+  clips: {
+    role: 'intro' | 'loop' | 'shutdown';
+    file_name: string;
+    parts: string[];
+    frame_count: number;
+    seconds: number;
+    /** All frames show the same picture. */
+    still: boolean;
+    /** `null` until the file is written. */
+    bytes: number | null;
+  }[];
+  notes: string[];
+}
+
 export type ExportResult =
   | { kind: 'bootanimation'; report: BuildReport }
   | {
@@ -208,6 +234,16 @@ export type ExportResult =
         module_id: string;
         target_overlay_path: string;
         inner_build_report: BuildReport;
+        install_instructions: string[];
+      };
+    }
+  | {
+      kind: 'samsung';
+      report: {
+        module_zip_path: string;
+        module_zip_size_bytes: number;
+        module_id: string;
+        plan: SamsungPlan;
         install_instructions: string[];
       };
     }

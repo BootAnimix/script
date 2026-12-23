@@ -1,12 +1,14 @@
 use bootanimix_core::{
     build_playback_schedule, build_project_to_archive, create_sample_project, detect_ffmpeg,
-    export_magisk_module, export_preview_video_with_ffmpeg, holds_project,
-    import_archive_to_project, import_to_project, inspect_zip_file, validate_archive_file,
-    validate_project, DiagnosticSeverity, ExistingProject, FrameFormat, ImportOptions,
-    PlaybackMode, ProjectManifest, RepeatCount, ResizeMode, RgbColor, ScheduleOptions,
-    ValidationOutcome, MAX_DIMENSION,
+    export_magisk_module, export_preview_video_with_ffmpeg, export_samsung_files,
+    export_samsung_module, holds_project, import_to_project, inspect_inner_animation,
+    inspect_qmg_file, inspect_zip_file, validate_file, validate_project, ArchiveContent,
+    DiagnosticSeverity, ExistingProject, FrameFormat, ImportOptions, MagiskExportSettings,
+    PlaybackMode, ProjectManifest, RepeatCount, ResizeMode, RgbColor, SamsungPlan, ScheduleOptions,
+    TransformSettings, ValidationOutcome, MAX_DIMENSION, SAMSUNG_INTRO_FILE, SAMSUNG_LOOP_FILE,
+    SAMSUNG_SHUTDOWN_FILE,
 };
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,27 +56,28 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Inspect a bootanimation.zip archive without modifying it
+    /// Inspect a bootanimation.zip archive or a Samsung .qmg file without modifying it
     Inspect {
-        /// Path to bootanimation.zip
+        /// Path to bootanimation.zip, bootsamsung.qmg, or a module
         archive: PathBuf,
     },
-    /// Validate a bootanimation.zip archive or project directory
+    /// Validate a project, a bootanimation.zip archive, a module, or a Samsung .qmg file
     Validate {
-        /// Path to bootanimation.zip or project directory / project.bootanimix.json
+        /// Project directory, project.bootanimix.json, .zip archive, or .qmg file
         target: PathBuf,
     },
-    /// Import frames, a bootanimation.zip, a Magisk module, or a video into a project
+    /// Import frames, a bootanimation.zip, a module, a video, or Samsung .qmg files into a project
     ///
-    /// A folder may hold numbered PNG/JPG frames, one sub-folder per part, or an
-    /// unpacked boot animation with its desc.txt.
+    /// A folder may hold numbered PNG/JPG frames, one sub-folder per part, an
+    /// unpacked boot animation with its desc.txt, or the .qmg files of a Samsung
+    /// phone. Importing bootsamsung.qmg includes the loop next to it.
     Import {
-        /// Source folder, .zip archive, or video file
+        /// Source folder, .zip archive, .qmg file, or video file
         source: PathBuf,
         /// Destination project directory
         #[arg(short, long)]
         output: PathBuf,
-        /// Frame rate [default: 30, or the archive's own rate]
+        /// Frame rate [default: 30, the archive's own rate, or 12 for .qmg files]
         #[arg(long)]
         fps: Option<u32>,
         /// Fit video frames into WIDTHxHEIGHT, with black bars if needed (e.g. 1080x2400)
@@ -105,12 +108,8 @@ enum Commands {
         /// Destination bootanimation.zip path
         #[arg(short, long)]
         output: PathBuf,
-        /// Explicit resize WidthxHeight (e.g. 1080x2400)
-        #[arg(long)]
-        resize: Option<String>,
-        /// Resize mode when --resize is used
-        #[arg(long, value_enum, default_value_t = CliResizeMode::Contain)]
-        resize_mode: CliResizeMode,
+        #[command(flatten)]
+        size: ResizeArgs,
         /// Explicitly flatten alpha channel against #RRGGBB background
         #[arg(long)]
         flatten_alpha: Option<String>,
@@ -129,7 +128,7 @@ enum Commands {
     },
     /// Generate a playback schedule or MP4 preview video from a project or archive
     Preview {
-        /// Project directory or bootanimation.zip
+        /// Project directory, bootanimation.zip, or .qmg file
         target: PathBuf,
         /// Optional output MP4 path (requires FFmpeg)
         #[arg(short, long)]
@@ -144,7 +143,7 @@ enum Commands {
         #[arg(long, conflicts_with = "boot_exit_tick")]
         loop_limit: Option<u32>,
     },
-    /// Export artifacts such as a flashable Magisk module
+    /// Export a flashable module, or an animation for Samsung phones
     Export {
         #[command(subcommand)]
         kind: ExportSubcommand,
@@ -167,28 +166,105 @@ enum ExportSubcommand {
         /// Destination Magisk module ZIP path
         #[arg(short, long)]
         output: PathBuf,
-        /// Override Magisk module ID (^[a-zA-Z][a-zA-Z0-9._-]+$)
-        #[arg(long)]
-        id: Option<String>,
-        /// Override Magisk module display name
-        #[arg(long)]
-        name: Option<String>,
-        /// Override the module version text (e.g. v1.2.0)
-        #[arg(long)]
-        module_version: Option<String>,
-        /// Override the numeric module version used for updates
-        #[arg(long)]
-        version_code: Option<u32>,
-        /// Override the module author
-        #[arg(long)]
-        author: Option<String>,
-        /// Override the module description
-        #[arg(long)]
-        description: Option<String>,
+        #[command(flatten)]
+        identity: ModuleIdentity,
         /// Override system overlay target path (e.g. system/product/media/bootanimation.zip)
         #[arg(long)]
         target_path: Option<String>,
     },
+    /// Export for Samsung phones, which play .qmg files instead of bootanimation.zip
+    ///
+    /// Makes a module for Magisk, KernelSU, or APatch. The parts before the endless
+    /// one become bootsamsung.qmg, which plays once. The endless one becomes
+    /// bootsamsungloop.qmg, which repeats until boot completes.
+    Samsung {
+        /// Project directory or path to project.bootanimix.json
+        project: PathBuf,
+        /// Destination module ZIP path, or a folder with --files-only
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Write only the .qmg files into a folder, without a module around them
+        #[arg(long)]
+        files_only: bool,
+        /// Replace .qmg files that are already in the folder
+        #[arg(long, requires = "files_only")]
+        force: bool,
+        /// Frames per second on the phone [default: the project's setting, usually 12]
+        #[arg(long)]
+        fps: Option<u32>,
+        #[command(flatten)]
+        size: ResizeArgs,
+        /// Round colours instead of mixing them: smaller files, but soft gradients show steps
+        #[arg(long)]
+        no_smoothing: bool,
+        /// Part to play when the phone is switched off
+        #[arg(long, value_name = "PART")]
+        shutdown_part: Option<String>,
+        #[command(flatten)]
+        identity: ModuleIdentity,
+    },
+}
+
+/// What the module manager shows about a module.
+#[derive(Args, Debug)]
+struct ModuleIdentity {
+    /// Override the module ID (^[a-zA-Z][a-zA-Z0-9._-]+$)
+    #[arg(long)]
+    id: Option<String>,
+    /// Override the module display name
+    #[arg(long)]
+    name: Option<String>,
+    /// Override the module version text (e.g. v1.2.0)
+    #[arg(long)]
+    module_version: Option<String>,
+    /// Override the numeric module version used for updates
+    #[arg(long)]
+    version_code: Option<u32>,
+    /// Override the module author
+    #[arg(long)]
+    author: Option<String>,
+    /// Override the module description
+    #[arg(long)]
+    description: Option<String>,
+}
+
+impl ModuleIdentity {
+    fn apply(self, settings: &mut MagiskExportSettings) {
+        for (field, value) in [
+            (&mut settings.module_id, self.id),
+            (&mut settings.module_name, self.name),
+            (&mut settings.version, self.module_version),
+            (&mut settings.author, self.author),
+            (&mut settings.description, self.description),
+        ] {
+            if let Some(value) = value {
+                *field = value;
+            }
+        }
+        if let Some(code) = self.version_code {
+            settings.version_code = code;
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct ResizeArgs {
+    /// Explicit resize WidthxHeight (e.g. 1080x2400)
+    #[arg(long)]
+    resize: Option<String>,
+    /// Resize mode when --resize is used
+    #[arg(long, value_enum, default_value_t = CliResizeMode::Contain)]
+    resize_mode: CliResizeMode,
+}
+
+impl ResizeArgs {
+    fn apply(self, transforms: &mut TransformSettings) -> Result<(), String> {
+        if let Some(size) = self.resize {
+            let (w, h) = parse_dimensions_arg(&size)?;
+            transforms.resize = Some((w, h, self.resize_mode.into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -267,8 +343,26 @@ fn print_warnings(manifest: &ProjectManifest) {
 
 fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
+        Commands::Inspect { archive } if has_extension(&archive, "qmg") => {
+            let info = inspect_qmg_file(&archive).map_err(|e| e.to_string())?;
+            if cli.json {
+                print_json(&info)?;
+            } else {
+                let frames = info.info.frame_count;
+                out!("Samsung animation: {}", info.path);
+                out!("Format:  QMG version {}", info.info.version);
+                out!("Size:    {} bytes", info.file_size_bytes);
+                out!("Header:  {}x{}", info.info.width, info.info.height);
+                out!(
+                    "Frames:  {frames}, or {:.1} seconds at the usual 12 FPS",
+                    frames as f64 / 12.0
+                );
+                out!("Largest: {} bytes in one frame", info.largest_frame_bytes);
+            }
+        }
+
         Commands::Inspect { archive } => {
-            let info = inspect_zip_file(&archive).map_err(|e| e.to_string())?;
+            let mut info = inspect_zip_file(&archive).map_err(|e| e.to_string())?;
             if cli.json {
                 print_json(&info)?;
                 return Ok(ExitCode::SUCCESS);
@@ -276,6 +370,20 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             out!("Archive: {}", archive.display());
             out!("Size:    {} bytes", info.archive_size_bytes);
             out!("Entries: {}", info.entries.len());
+            match info.content() {
+                ArchiveContent::Module(inner) => {
+                    out!("Module:  contains {inner}");
+                    info = inspect_inner_animation(&archive, inner).map_err(|e| e.to_string())?;
+                }
+                ArchiveContent::Samsung => {
+                    out!("Samsung animations:");
+                    for file in info.samsung_animations() {
+                        out!("  - {}: {} bytes", file.name, file.uncompressed_size);
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                ArchiveContent::BootAnimation | ArchiveContent::Unknown => {}
+            }
             match (&info.parsed_descriptor, &info.descriptor_error) {
                 (Some(desc), _) => {
                     out!(
@@ -319,15 +427,12 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
         }
 
         Commands::Validate { target } => {
-            let is_project = target.is_dir()
-                || target
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            let is_project = target.is_dir() || has_extension(&target, "json");
             let report = if is_project {
                 let (manifest, dir) = load_project(&target)?;
                 validate_project(&manifest, &dir)
             } else {
-                validate_archive_file(&target)
+                validate_file(&target)
             }
             .map_err(|e| e.to_string())?;
 
@@ -426,8 +531,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
         Commands::Build {
             project,
             output,
-            resize,
-            resize_mode,
+            size,
             flatten_alpha,
             format,
             optimize_png,
@@ -435,10 +539,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             drop_unknown,
         } => {
             let (mut manifest, project_dir) = load_project(&project)?;
-            if let Some(size) = resize {
-                let (w, h) = parse_dimensions_arg(&size)?;
-                manifest.transforms.resize = Some((w, h, resize_mode.into()));
-            }
+            size.apply(&mut manifest.transforms)?;
             if let Some(hex) = flatten_alpha {
                 let color = RgbColor::parse_hex(&hex)
                     .ok_or_else(|| format!("invalid hex color '{hex}' (expected #RRGGBB)"))?;
@@ -487,12 +588,11 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             loop_limit,
         } => {
             let temp_project;
-            let is_archive = target
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-            let (manifest, project_dir) = if is_archive {
+            let needs_import = has_extension(&target, "zip") || has_extension(&target, "qmg");
+            let (manifest, project_dir) = if needs_import {
                 temp_project = tempfile::tempdir().map_err(|e| e.to_string())?;
-                let manifest = import_archive_to_project(&target, temp_project.path())
+                let options = ImportOptions::default();
+                let manifest = import_to_project(&target, temp_project.path(), &options)
                     .map_err(|e| e.to_string())?;
                 (manifest, temp_project.path().to_path_buf())
             } else {
@@ -546,31 +646,14 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 ExportSubcommand::Magisk {
                     project,
                     output,
-                    id,
-                    name,
-                    module_version,
-                    version_code,
-                    author,
-                    description,
+                    identity,
                     target_path,
                 },
         } => {
             let (mut manifest, project_dir) = load_project(&project)?;
-            let settings = &mut manifest.magisk;
-            for (field, value) in [
-                (&mut settings.module_id, id),
-                (&mut settings.module_name, name),
-                (&mut settings.version, module_version),
-                (&mut settings.author, author),
-                (&mut settings.description, description),
-                (&mut settings.target_path, target_path),
-            ] {
-                if let Some(value) = value {
-                    *field = value;
-                }
-            }
-            if let Some(code) = version_code {
-                settings.version_code = code;
+            identity.apply(&mut manifest.magisk);
+            if let Some(path) = target_path {
+                manifest.magisk.target_path = path;
             }
             let report = export_magisk_module(&manifest, &project_dir, &output)
                 .map_err(|e| e.to_string())?;
@@ -580,6 +663,66 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 out!("Exported Magisk module {}", report.module_zip_path);
                 out!("Module ID: {}", report.module_id);
                 out!("Replaces:  /{}", report.target_overlay_path);
+                out!("");
+                for (index, step) in report.install_instructions.iter().enumerate() {
+                    out!("{}. {step}", index + 1);
+                }
+            }
+        }
+
+        Commands::Export {
+            kind:
+                ExportSubcommand::Samsung {
+                    project,
+                    output,
+                    files_only,
+                    force,
+                    fps,
+                    size,
+                    no_smoothing,
+                    shutdown_part,
+                    identity,
+                },
+        } => {
+            let (mut manifest, project_dir) = load_project(&project)?;
+            identity.apply(&mut manifest.magisk);
+            size.apply(&mut manifest.transforms)?;
+            let settings = &mut manifest.samsung;
+            settings.fps = fps.unwrap_or(settings.fps);
+            settings.smooth_gradients &= !no_smoothing;
+            if shutdown_part.is_some() {
+                settings.shutdown_part = shutdown_part;
+            }
+
+            if files_only {
+                let existing = [SAMSUNG_INTRO_FILE, SAMSUNG_LOOP_FILE, SAMSUNG_SHUTDOWN_FILE]
+                    .into_iter()
+                    .find(|name| output.join(name).exists());
+                if let (Some(name), false) = (existing, force) {
+                    return Err(format!(
+                        "'{}' already contains {name}; pass --force to replace it",
+                        output.display()
+                    ));
+                }
+                let plan = export_samsung_files(&manifest, &project_dir, &output)
+                    .map_err(|e| e.to_string())?;
+                if cli.json {
+                    print_json(&plan)?;
+                } else {
+                    out!("Wrote the Samsung animation into {}", output.display());
+                    print_samsung_plan(&plan);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let report = export_samsung_module(&manifest, &project_dir, &output)
+                .map_err(|e| e.to_string())?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                out!("Exported Samsung module {}", report.module_zip_path);
+                out!("Module ID: {}", report.module_id);
+                print_samsung_plan(&report.plan);
                 out!("");
                 for (index, step) in report.install_instructions.iter().enumerate() {
                     out!("{}. {step}", index + 1);
@@ -636,6 +779,36 @@ fn print_project_summary(manifest: &ProjectManifest) {
             describe_repeat(decl.repeat)
         );
     }
+}
+
+fn print_samsung_plan(plan: &SamsungPlan) {
+    out!(
+        "Screen:    {}x{} @ {} FPS",
+        plan.width,
+        plan.height,
+        plan.fps
+    );
+    for clip in &plan.clips {
+        let length = if clip.still {
+            "a still picture".to_string()
+        } else {
+            format!("{} frames, {:.1} seconds", clip.frame_count, clip.seconds)
+        };
+        out!(
+            "  - {}: {}, {length}, {} bytes",
+            clip.file_name,
+            clip.parts.join(" + "),
+            clip.bytes.unwrap_or(0)
+        );
+    }
+    for note in &plan.notes {
+        out!("Note: {note}");
+    }
+}
+
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
 }
 
 fn load_project(path: &Path) -> Result<(ProjectManifest, PathBuf), String> {

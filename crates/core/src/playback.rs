@@ -2,7 +2,7 @@
 
 use crate::error::CoreError;
 use crate::ffmpeg::{detect_ffmpeg, ffmpeg_command};
-use crate::manifest::{ProjectManifest, ProjectPart};
+use crate::manifest::{FrameAssetRef, ProjectManifest, ProjectPart};
 use crate::model::{PartDeclaration, PlaybackMode, RepeatCount, RgbColor, TrimRect};
 use crate::transform::{decode, place_on_canvas};
 use crate::util::{persist_over, temp_file_beside};
@@ -293,13 +293,33 @@ pub fn render_frame(
     frame: &ScheduledFrame,
     canvas: (u32, u32),
 ) -> Result<RgbaImage, CoreError> {
+    let asset = FrameAssetRef {
+        relative_path: frame.relative_path.clone(),
+        trim: frame.trim,
+    };
+    compose_frame(
+        project_dir,
+        &asset,
+        frame.background_color,
+        frame.fade_opacity,
+        canvas,
+    )
+}
+
+/// Draw a frame over its background, at animation size.
+pub(crate) fn compose_frame(
+    project_dir: &Path,
+    frame: &FrameAssetRef,
+    bg: RgbColor,
+    opacity: f32,
+    canvas: (u32, u32),
+) -> Result<RgbaImage, CoreError> {
     let path = ProjectManifest::resolve_asset_path(project_dir, &frame.relative_path)?;
     let bytes = std::fs::read(&path)?;
     let layer = place_on_canvas(&decode(&bytes)?.to_rgba8(), frame.trim, canvas);
-    let bg = frame.background_color;
     let mut out = RgbaImage::from_pixel(canvas.0, canvas.1, Rgba([bg.r, bg.g, bg.b, 255]));
     for (dst, src) in out.pixels_mut().zip(layer.pixels()) {
-        let alpha = src[3] as f32 / 255.0 * frame.fade_opacity;
+        let alpha = src[3] as f32 / 255.0 * opacity;
         for c in 0..3 {
             dst[c] = (src[c] as f32 * alpha + dst[c] as f32 * (1.0 - alpha)).round() as u8;
         }
@@ -393,7 +413,8 @@ pub fn export_preview_video_with_ffmpeg(
 mod tests {
     use super::*;
     use crate::manifest::{
-        FrameAssetRef, MagiskExportSettings, ProjectPart, TransformSettings, CURRENT_SCHEMA_VERSION,
+        FrameAssetRef, MagiskExportSettings, ProjectPart, SamsungExportSettings, TransformSettings,
+        CURRENT_SCHEMA_VERSION,
     };
     use crate::model::{AnimationDescriptor, PartDeclaration};
 
@@ -453,6 +474,7 @@ mod tests {
             ],
             transforms: TransformSettings::default(),
             magisk: MagiskExportSettings::default(),
+            samsung: SamsungExportSettings::default(),
             source_archive: None,
             import_warnings: vec![],
         }

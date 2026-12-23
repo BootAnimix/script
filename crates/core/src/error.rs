@@ -23,6 +23,9 @@ pub enum CoreError {
     #[error("FFmpeg unavailable or failed: {0}")]
     Ffmpeg(String),
 
+    #[error("Samsung animation error: {0}")]
+    Qmg(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

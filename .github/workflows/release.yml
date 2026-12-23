@@ -107,7 +107,7 @@ jobs:
           mkdir -p "${stage}"
           cp "target/${{ matrix.target }}/release/bootanimix${ext}" "${stage}/"
           cp "target/${{ matrix.target }}/release/bootanimix-tui${ext}" "${stage}/"
-          cp README.md LICENSE CHANGELOG.md "${stage}/"
+          cp README.md LICENSE THIRD-PARTY.md CHANGELOG.md "${stage}/"
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         shell: bash

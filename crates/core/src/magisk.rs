@@ -39,6 +39,12 @@ exit 0
 "#;
 const UPDATER_SCRIPT: &str = "#MAGISK\n";
 
+/// Files that every module ZIP starts with, whatever it installs.
+pub(crate) const INSTALLER_FILES: [(&str, &str); 2] = [
+    ("META-INF/com/google/android/update-binary", UPDATE_BINARY),
+    ("META-INF/com/google/android/updater-script", UPDATER_SCRIPT),
+];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MagiskExportReport {
     pub module_zip_path: String,
@@ -56,6 +62,24 @@ pub struct MagiskExportReport {
 /// - `versionCode` must be an integer
 /// - `target_path` must be a safe relative path under `system/` ending with `.zip`
 pub fn validate_magisk_settings(settings: &MagiskExportSettings) -> Result<(), CoreError> {
+    validate_module_identity(settings)?;
+
+    let tp = settings.target_path.trim_matches('/');
+    if !is_safe_archive_entry_path(tp)
+        || tp.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !tp.starts_with("system/")
+        || !tp.ends_with(".zip")
+    {
+        return Err(CoreError::Pipeline(format!(
+            "Magisk target_path '{}' must be a safe relative path under 'system/' ending in '.zip' (e.g. 'system/media/bootanimation.zip' or 'system/product/media/bootanimation.zip')",
+            settings.target_path
+        )));
+    }
+    Ok(())
+}
+
+/// Check everything that ends up in `module.prop`.
+fn validate_module_identity(settings: &MagiskExportSettings) -> Result<(), CoreError> {
     let id = settings.module_id.trim();
     if id.len() < 2 {
         return Err(CoreError::Pipeline(
@@ -92,25 +116,12 @@ pub fn validate_magisk_settings(settings: &MagiskExportSettings) -> Result<(), C
             "Magisk module versionCode must be a positive integer".to_string(),
         ));
     }
-
-    let tp = settings.target_path.trim_matches('/');
-    if !is_safe_archive_entry_path(tp)
-        || tp.chars().any(|c| c.is_whitespace() || c.is_control())
-        || !tp.starts_with("system/")
-        || !tp.ends_with(".zip")
-    {
-        return Err(CoreError::Pipeline(format!(
-            "Magisk target_path '{}' must be a safe relative path under 'system/' ending in '.zip' (e.g. 'system/media/bootanimation.zip' or 'system/product/media/bootanimation.zip')",
-            settings.target_path
-        )));
-    }
-
     Ok(())
 }
 
 /// Generate a UNIX-LF formatted `module.prop` string.
 pub fn format_module_prop(settings: &MagiskExportSettings) -> Result<String, CoreError> {
-    validate_magisk_settings(settings)?;
+    validate_module_identity(settings)?;
     let clean = |s: &str| s.replace(['\r', '\n'], " ").trim().to_string();
     Ok(format!(
         "id={}\nname={}\nversion={}\nversionCode={}\nauthor={}\ndescription={}\n",
@@ -144,19 +155,12 @@ pub fn export_magisk_module(
     {
         let mut zw = ZipWriter::new(temp_outer.as_file());
         let options = deterministic_file_options(CompressionMethod::Stored);
-        let files: [(&str, &[u8]); 4] = [
-            (
-                "META-INF/com/google/android/update-binary",
-                UPDATE_BINARY.as_bytes(),
-            ),
-            (
-                "META-INF/com/google/android/updater-script",
-                UPDATER_SCRIPT.as_bytes(),
-            ),
+        let contents: [(&str, &[u8]); 2] = [
             ("module.prop", module_prop_text.as_bytes()),
             (&target_overlay_path, &inner_bytes),
         ];
-        for (name, bytes) in files {
+        let installer = INSTALLER_FILES.map(|(name, text)| (name, text.as_bytes()));
+        for (name, bytes) in installer.into_iter().chain(contents) {
             zw.start_file(name, options)
                 .map_err(|e| CoreError::Archive(format!("failed to write {name}: {e}")))?;
             zw.write_all(bytes)?;

@@ -9,7 +9,10 @@
 //! commands on the main thread, where decoding a project would freeze the
 //! window.
 
-use bootanimix_core::{FfmpegInfo, ImportOptions, ProjectManifest};
+use bootanimix_core::{
+    FfmpegInfo, ImportOptions, ProjectManifest, SamsungExportSettings, SamsungPlan,
+    TransformSettings,
+};
 use bootanimix_gui_lib::{
     ExportKind, ExportResult, PreviewOptions, SourceInfo, Studio, WorkspaceSnapshot,
 };
@@ -138,6 +141,15 @@ fn studio_suggest_output(studio: Session<'_>, kind: ExportKind) -> Result<String
 }
 
 #[tauri::command(async)]
+fn studio_plan_samsung(
+    studio: Session<'_>,
+    samsung: SamsungExportSettings,
+    transforms: TransformSettings,
+) -> Result<SamsungPlan, String> {
+    guarded(|| studio.plan_samsung(samsung, transforms))
+}
+
+#[tauri::command(async)]
 fn studio_export(
     studio: Session<'_>,
     kind: ExportKind,
@@ -174,6 +186,7 @@ pub fn run() {
             studio_set_audio,
             studio_read_frame,
             studio_suggest_output,
+            studio_plan_samsung,
             studio_export,
             studio_ffmpeg
         ])

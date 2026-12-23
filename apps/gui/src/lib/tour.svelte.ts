@@ -83,7 +83,7 @@ export const STEPS: TourStep[] = [
   {
     target: 'export',
     title: 'Take it to your phone',
-    body: 'Export a bootanimation.zip, a Magisk module you can flash, or a video to share. The file is verified before it is handed to you.',
+    body: 'Export a Magisk module, a module for Samsung phones, a plain bootanimation.zip, or a video to share. The file is verified before it is handed to you.',
   },
 ];
 

@@ -35,7 +35,7 @@ export interface Toast {
 }
 
 const IMAGES = [{ name: 'PNG and JPEG images', extensions: ['png', 'jpg', 'jpeg'] }];
-const ARCHIVES = [{ name: 'Boot animation or Magisk module', extensions: ['zip'] }];
+const ARCHIVES = [{ name: 'Boot animation or module', extensions: ['zip', 'qmg'] }];
 const VIDEOS = [
   { name: 'Video or GIF', extensions: ['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', 'gif'] },
 ];
@@ -255,12 +255,12 @@ class Studio {
 
   // --------------------------------------------------------------- import
 
-  async pickSource(kind: SourceKind): Promise<void> {
+  async pickSource(kind: Exclude<SourceKind, 'samsung'>): Promise<void> {
     const path = await openDialog(
       kind === 'folder'
         ? { directory: true, title: 'Choose a folder of frames' }
         : kind === 'archive'
-          ? { filters: ARCHIVES, title: 'Choose a bootanimation.zip or Magisk module' }
+          ? { filters: ARCHIVES, title: 'Choose a bootanimation.zip, module, or .qmg file' }
           : { filters: VIDEOS, title: 'Choose a video or GIF' },
     );
     if (path) await this.importPath(path);
@@ -434,6 +434,7 @@ class Studio {
       for (const p of m.parts) if (p.name === from) p.name = name;
       const colors = m.descriptor.dynamic_colors;
       if (colors?.part_path === from) colors.part_path = name;
+      if (m.samsung.shutdown_part === from) m.samsung.shutdown_part = name;
     });
   }
 

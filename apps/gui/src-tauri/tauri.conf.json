@@ -44,10 +44,13 @@
       "icons/icon.ico"
     ],
     "shortDescription": "Visual editor for Android boot animations",
-    "longDescription": "BootAnimix Studio is the desktop visual editor for Android boot animations. Inspect and edit descriptors, scrub the playback timeline, validate frames, and export verified ZIP_STORED bootanimation.zip archives or flashable Magisk modules.",
+    "longDescription": "BootAnimix Studio is the desktop visual editor for Android boot animations. Inspect and edit descriptors, scrub the playback timeline, validate frames, and export verified ZIP_STORED bootanimation.zip archives, flashable Magisk modules, or modules with the animation files of Samsung phones.",
     "category": "DeveloperTool",
     "copyright": "Copyright (c) BootAnimix contributors",
     "licenseFile": "../../../LICENSE",
+    "resources": {
+      "../../../THIRD-PARTY.md": "THIRD-PARTY.md"
+    },
     "macOS": {
       "minimumSystemVersion": "10.13",
       "signingIdentity": "-"

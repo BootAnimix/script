@@ -1,12 +1,14 @@
 use crate::archive::{
-    inspect_zip_file, is_safe_archive_entry_path, split_entry_path, ArchiveInspection,
-    MAX_SINGLE_ENTRY_BYTES,
+    extract_inner_animation, inspect_zip_file, is_safe_archive_entry_path, split_entry_path,
+    ArchiveContent, ArchiveInspection, MAX_SINGLE_ENTRY_BYTES,
 };
 use crate::descriptor::validate_part_name;
 use crate::error::CoreError;
 use crate::frames::{order_frame_names, FrameFormat};
 use crate::manifest::ProjectManifest;
 use crate::model::{AnimationDescriptor, PlaybackMode, RepeatCount, TrimRect};
+use crate::qmg::{frame_limit_bytes, is_qmg_file_name, QmgReader};
+use crate::samsung::SamsungClipRole;
 use crate::util::parallel_map;
 use image::{ColorType, GenericImageView};
 use serde::{Deserialize, Serialize};
@@ -197,6 +199,140 @@ enum Source {
     Archive,
     /// An editable project: judged by whether it can be built.
     Project,
+}
+
+/// Validate whatever somebody points at: a `bootanimation.zip`, a module that
+/// contains one, or the `.qmg` files of Samsung phones, alone or in a module.
+pub fn validate_file(path: &Path) -> Result<ValidationReport, CoreError> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut samsung = SamsungCheck::default();
+    if is_qmg_file_name(&name) {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        samsung.play(&name, size, file);
+        return Ok(samsung.report(size));
+    }
+
+    let inspection = inspect_zip_file(path)?;
+    match inspection.content() {
+        ArchiveContent::BootAnimation | ArchiveContent::Unknown => validate_archive_file(path),
+        ArchiveContent::Module(inner) => {
+            let dir = tempfile::tempdir()?;
+            let unpacked = dir.path().join("bootanimation.zip");
+            extract_inner_animation(path, inner, &unpacked)?;
+            validate_archive_file(&unpacked)
+        }
+        ArchiveContent::Samsung => {
+            let mut module = ZipArchive::new(BufReader::new(File::open(path)?))
+                .map_err(|e| CoreError::Archive(e.to_string()))?;
+            for file in inspection.samsung_animations() {
+                match module.by_name(&file.name) {
+                    Ok(entry) => samsung.play(&file.name, file.uncompressed_size, entry),
+                    Err(e) => samsung.complain(&file.name, e.to_string()),
+                }
+            }
+            Ok(samsung.report(inspection.archive_size_bytes))
+        }
+    }
+}
+
+/// Compare the length of a Samsung animation with what is known to work.
+pub(crate) fn diagnose_samsung_length(
+    role: SamsungClipRole,
+    file: &str,
+    frames: usize,
+) -> Option<Diagnostic> {
+    /// The longest animations that people use on their phones.
+    const LONGEST_KNOWN: usize = 256;
+    // Samsung's guidelines for companies. Its own phones exceed them, too.
+    let allowed = match role {
+        SamsungClipRole::Intro | SamsungClipRole::Loop => 99,
+        SamsungClipRole::Shutdown => 30,
+    };
+    let (severity, message, remediation) = if frames > LONGEST_KNOWN {
+        (
+            Warning,
+            format!("'{file}' has {frames} frames. No Samsung animation we know of has more than {LONGEST_KNOWN}, so a phone may refuse it."),
+            "Shorten it to be safe.",
+        )
+    } else if frames > allowed {
+        (
+            Info,
+            format!("'{file}' has {frames} frames. Samsung's guidelines allow {allowed}, although longer ones are in use."),
+            "Shorten it if your phone does not play it.",
+        )
+    } else {
+        return None;
+    };
+    Some(Diagnostic::new(
+        severity,
+        "BA-QMG-003",
+        Some(file),
+        message,
+        remediation,
+    ))
+}
+
+/// Findings about the animations of a Samsung phone.
+#[derive(Default)]
+struct SamsungCheck {
+    diagnostics: Vec<Diagnostic>,
+    frames: BTreeMap<String, usize>,
+    bytes: u64,
+}
+
+impl SamsungCheck {
+    /// Read a file from start to end, like the phone would.
+    fn play(&mut self, name: &str, size: u64, file: impl Read) {
+        let mut frames = 0;
+        let played = QmgReader::new(BufReader::new(file)).and_then(|mut reader| {
+            while reader.next_frame()?.is_some() {
+                frames += 1;
+            }
+            let limit = frame_limit_bytes(reader.info().width, reader.info().height);
+            Ok(reader.largest_frame_bytes() as u64 <= limit)
+        });
+        match played {
+            Ok(true) => {}
+            Ok(false) => self.diagnostics.push(Diagnostic::new(
+                Error,
+                "BA-QMG-002",
+                Some(name),
+                format!("'{name}' has a frame that takes more space than its bare pixels, so a phone refuses it"),
+                "Make the animation again from pictures with less noise.",
+            )),
+            Err(CoreError::Qmg(text)) => self.complain(name, text),
+            Err(other) => self.complain(name, other.to_string()),
+        }
+        if let Some(role) = SamsungClipRole::of_file(name) {
+            self.diagnostics
+                .extend(diagnose_samsung_length(role, name, frames));
+        }
+        self.frames.insert(name.to_string(), frames);
+        self.bytes = self.bytes.saturating_add(size);
+    }
+
+    fn complain(&mut self, name: &str, problem: String) {
+        self.diagnostics.push(Diagnostic::new(
+            Error,
+            "BA-QMG-001",
+            Some(name),
+            format!("'{name}': {problem}"),
+            "Export the file again, or get a fresh copy of it.",
+        ));
+    }
+
+    fn report(self, file_size: u64) -> ValidationReport {
+        let performance = PerformanceSummary {
+            total_frames: self.frames.values().sum(),
+            total_image_bytes: self.bytes,
+            archive_size_bytes: file_size,
+            per_part_frames: self.frames,
+            finite_duration_seconds: None,
+            has_infinite_loop: false,
+        };
+        ValidationReport::from_parts(self.diagnostics, performance, None)
+    }
 }
 
 /// Validate a `bootanimation.zip` archive on disk.
@@ -1070,6 +1206,83 @@ mod tests {
         assert_eq!(report.outcome, ValidationOutcome::Valid);
         assert!(report.diagnostics.is_empty());
         assert_eq!(report.performance.total_frames, 2);
+    }
+
+    #[test]
+    fn modules_and_samsung_files_are_judged_by_their_animation() {
+        use crate::{create_sample_project, export_magisk_module, export_samsung_module};
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let manifest = create_sample_project(&project).unwrap();
+        let (module, samsung) = (
+            dir.path().join("module.zip"),
+            dir.path().join("samsung.zip"),
+        );
+        export_magisk_module(&manifest, &project, &module).unwrap();
+        export_samsung_module(&manifest, &project, &samsung).unwrap();
+
+        let report = validate_file(&module).unwrap();
+        assert_eq!(report.outcome, ValidationOutcome::Valid);
+        assert_eq!(report.descriptor.as_ref(), Some(&manifest.descriptor));
+
+        let report = validate_file(&samsung).unwrap();
+        assert_eq!(report.outcome, ValidationOutcome::Valid);
+        assert_eq!(report.performance.per_part_frames.len(), 2);
+        assert_eq!(report.performance.total_frames, 24);
+
+        // The same module with an animation that ends too early.
+        let (mut whole, damaged) = (Vec::new(), dir.path().join("damaged.zip"));
+        let mut module = ZipArchive::new(File::open(&samsung).unwrap()).unwrap();
+        let name = "system/media/bootsamsungloop.qmg";
+        module
+            .by_name(name)
+            .unwrap()
+            .read_to_end(&mut whole)
+            .unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(&damaged).unwrap());
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, &whole[..whole.len() / 2]).unwrap();
+        zip.finish().unwrap();
+        let report = validate_file(&damaged).unwrap();
+        assert_eq!(report.outcome, ValidationOutcome::Invalid);
+        assert_eq!(codes(&report), ["BA-QMG-001"]);
+        assert!(report.diagnostics[0].message.contains(name));
+    }
+
+    #[test]
+    fn samsung_files_are_compared_with_the_limits_of_phones() {
+        use crate::qmg::{write_qmg, QmgFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let validate = |name: &str, frames: usize, pixels: Vec<u16>| {
+            let path = dir.path().join(name);
+            let format = QmgFormat {
+                width: 16,
+                height: 16,
+                frame_delay_ms: 83,
+                repeats: false,
+            };
+            let mut file = File::create(&path).unwrap();
+            write_qmg(&mut file, format, &vec![0; frames], |_| Ok(pixels.clone())).unwrap();
+            validate_file(&path).unwrap()
+        };
+        let calm = vec![0; 256];
+
+        let usual = validate("bootsamsung.qmg", 99, calm.clone());
+        assert!(usual.diagnostics.is_empty());
+        let long = validate("shutdown.qmg", 62, calm.clone());
+        assert_eq!(codes(&long), ["BA-QMG-003"]);
+        assert_eq!(long.outcome, ValidationOutcome::Valid);
+        let very_long = validate("bootsamsungloop.qmg", 257, calm.clone());
+        assert_eq!(very_long.outcome, ValidationOutcome::ValidWithWarnings);
+        let another_name = validate("my idea.qmg", 257, calm);
+        assert!(another_name.diagnostics.is_empty(), "it could be anything");
+
+        // Neighbours far apart, so that every pixel is stored as it is.
+        let noise = (0..256u32).map(|i| ((i * 40_503) >> 3) as u16).collect();
+        let refused = validate("bootsamsung.qmg", 2, noise);
+        assert_eq!(codes(&refused), ["BA-QMG-002"]);
+        assert_eq!(refused.outcome, ValidationOutcome::Invalid);
     }
 
     #[test]

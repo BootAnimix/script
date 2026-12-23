@@ -2,6 +2,7 @@ use crate::descriptor::{lint_descriptor_text, parse_descriptor_lenient, Descript
 use crate::error::CoreError;
 use crate::frames::is_frame_file_name;
 use crate::model::AnimationDescriptor;
+use crate::qmg::is_qmg_file_name;
 use crate::util::{persist_over, temp_file_beside};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -41,6 +42,68 @@ pub struct ArchiveInspection {
     #[serde(default)]
     pub descriptor_lints: Vec<DescriptorLint>,
     pub part_frame_counts: BTreeMap<String, usize>,
+}
+
+/// What an archive would show on a phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveContent<'a> {
+    /// A `bootanimation.zip`.
+    BootAnimation,
+    /// A module that contains a `bootanimation.zip` with this path.
+    Module(&'a str),
+    /// The `.qmg` files of Samsung phones, usually in a module.
+    Samsung,
+    Unknown,
+}
+
+impl ArchiveInspection {
+    pub fn content(&self) -> ArchiveContent<'_> {
+        if self.has_desc_txt {
+            return ArchiveContent::BootAnimation;
+        }
+        let inner = self
+            .entries
+            .iter()
+            .find(|e| !e.is_dir && e.name.ends_with("/bootanimation.zip"));
+        match inner {
+            Some(inner) => ArchiveContent::Module(&inner.name),
+            None if self.samsung_animations().next().is_some() => ArchiveContent::Samsung,
+            None => ArchiveContent::Unknown,
+        }
+    }
+
+    pub fn samsung_animations(&self) -> impl Iterator<Item = &ArchiveEntryInfo> {
+        self.entries
+            .iter()
+            .filter(|e| !e.is_dir && is_qmg_file_name(&e.name))
+    }
+}
+
+/// Copy the `bootanimation.zip` of a module into a file of its own.
+pub(crate) fn extract_inner_animation(
+    module: &Path,
+    name: &str,
+    dest: &Path,
+) -> Result<(), CoreError> {
+    let archive_error = |e: zip::result::ZipError| CoreError::Archive(e.to_string());
+    let mut module = ZipArchive::new(BufReader::new(File::open(module)?)).map_err(archive_error)?;
+    let mut entry = module
+        .by_name(name)
+        .map_err(archive_error)?
+        .take(MAX_TOTAL_UNCOMPRESSED_BYTES);
+    std::io::copy(&mut entry, &mut File::create(dest)?)?;
+    if entry.limit() == 0 {
+        return Err(CoreError::Archive(format!("'{name}' is too large")));
+    }
+    Ok(())
+}
+
+/// Read-only inspection of the `bootanimation.zip` in a module.
+pub fn inspect_inner_animation(module: &Path, name: &str) -> Result<ArchiveInspection, CoreError> {
+    let dir = tempfile::tempdir()?;
+    let unpacked = dir.path().join("bootanimation.zip");
+    extract_inner_animation(module, name, &unpacked)?;
+    inspect_zip_file(&unpacked)
 }
 
 /// Split an entry path into its part directory and file name, the same way
@@ -489,6 +552,32 @@ fn scan_central_directory_names<R: Read + Seek>(reader: &mut R) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_archive_is_recognised_by_what_it_contains() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("some.zip");
+        let inspect = |names: &[&str]| {
+            let mut zip = ZipWriter::new(File::create(&path).unwrap());
+            for name in names {
+                zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            }
+            zip.finish().unwrap();
+            inspect_zip_file(&path).unwrap()
+        };
+
+        let plain = inspect(&["desc.txt", "part0/0.png"]);
+        assert_eq!(plain.content(), ArchiveContent::BootAnimation);
+        let inner = "system/product/media/bootanimation.zip";
+        let module = inspect(&["module.prop", inner]);
+        assert_eq!(module.content(), ArchiveContent::Module(inner));
+        let samsung = inspect(&["module.prop", "__MACOSX/._a.qmg", "system/media/a.QMG"]);
+        assert_eq!(samsung.content(), ArchiveContent::Samsung);
+        let names = samsung.samsung_animations().map(|e| e.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["system/media/a.QMG"]);
+        let other = inspect(&["photos/1.png", "__MACOSX/._a.qmg"]);
+        assert_eq!(other.content(), ArchiveContent::Unknown);
+    }
 
     #[test]
     fn stored_zip_builder_verifies_compression_zero_and_is_deterministic() {

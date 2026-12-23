@@ -23,7 +23,7 @@
       kind: 'archive',
       icon: Zip,
       title: 'Existing boot animation',
-      detail: 'A bootanimation.zip, or a Magisk module that has one inside.',
+      detail: 'A bootanimation.zip, a module, or a .qmg file from a Samsung phone.',
     },
   ] as const;
 </script>

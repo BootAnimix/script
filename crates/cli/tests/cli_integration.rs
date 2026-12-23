@@ -163,6 +163,94 @@ fn import_protects_existing_projects_unless_forced() {
 }
 
 #[test]
+fn samsung_animations_go_out_and_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = |name: &str| dir.path().join(name).display().to_string();
+    let bootanimix = |line: &[&str]| {
+        let out = Command::new(cli_bin()).args(line).output().unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+        let complaint = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), printed, complaint)
+    };
+    let (project, module, files) = (text("project"), text("module.zip"), text("files"));
+    bootanimix(&["sample", &project]);
+
+    let (code, printed, complaint) = bootanimix(&[
+        "export", "samsung", &project, "-o", &module, "--fps", "15", "--resize", "90x200", "--id",
+        "my_phone",
+    ]);
+    assert_eq!(code, Some(0), "{complaint}");
+    assert!(printed.contains("90x200 @ 15 FPS"), "{printed}");
+    assert!(printed.contains("Left out: 'part2'"), "{printed}");
+    let (_, printed, _) = bootanimix(&["inspect", &module]);
+    assert!(
+        printed.contains("system/media/bootsamsungloop.qmg"),
+        "{printed}"
+    );
+    assert!(!printed.contains("WARNING"), "{printed}");
+    let (code, printed, _) = bootanimix(&["validate", &module]);
+    assert_eq!(code, Some(0), "{printed}");
+    assert!(printed.contains("Outcome: valid\n"), "{printed}");
+
+    let (code, printed, complaint) =
+        bootanimix(&["--json", "import", &module, "-o", &text("imported")]);
+    assert_eq!(code, Some(0), "{complaint}");
+    let manifest: serde_json::Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(manifest["descriptor"]["fps"], 15);
+    assert_eq!(manifest["descriptor"]["width"], 90);
+    assert_eq!(manifest["magisk"]["module_id"], "my_phone");
+
+    let export = |extra: &[&str]| {
+        let line = ["export", "samsung", &project, "-o", &files, "--files-only"];
+        bootanimix(&[&line[..], extra].concat())
+    };
+    assert_eq!(export(&[]).0, Some(0));
+    let (code, _, complaint) = export(&[]);
+    assert_eq!(code, Some(1), "existing files are kept");
+    assert!(complaint.contains("--force"), "{complaint}");
+    assert_eq!(export(&["--force", "--no-smoothing"]).0, Some(0));
+
+    let intro = format!("{files}/bootsamsung.qmg");
+    let (_, printed, _) = bootanimix(&["--json", "inspect", &intro]);
+    let info: serde_json::Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(
+        (&info["width"], &info["frame_count"]),
+        (&360.into(), &10.into())
+    );
+    let (code, printed, _) = bootanimix(&["preview", &intro]);
+    assert_eq!(code, Some(0));
+    assert!(printed.contains("360x780 @ 12 FPS"), "{printed}");
+
+    let whole = std::fs::read(&intro).unwrap();
+    std::fs::write(&intro, &whole[..whole.len() - 9]).unwrap();
+    let (code, printed, _) = bootanimix(&["validate", &intro]);
+    assert_eq!(code, Some(2));
+    assert!(printed.contains("BA-QMG-001"), "{printed}");
+}
+
+#[test]
+fn a_module_is_judged_by_the_animation_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, module) = (dir.path().join("p"), dir.path().join("module.zip"));
+    run(&["sample".as_ref(), project.as_os_str()]);
+    run(&[
+        "export".as_ref(),
+        "magisk".as_ref(),
+        project.as_os_str(),
+        "-o".as_ref(),
+        module.as_os_str(),
+    ]);
+
+    let validated = run(&["validate".as_ref(), module.as_os_str()]);
+    assert_eq!(validated.status.code(), Some(0));
+    let inspected = run(&["inspect".as_ref(), module.as_os_str()]);
+    let printed = String::from_utf8_lossy(&inspected.stdout).into_owned();
+    assert!(printed.contains("/bootanimation.zip"), "{printed}");
+    assert!(printed.contains("360x780 @ 30 FPS"), "{printed}");
+    assert!(!printed.contains("WARNING"), "{printed}");
+}
+
+#[test]
 fn validate_exit_code_distinguishes_invalid_from_failed() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("p");

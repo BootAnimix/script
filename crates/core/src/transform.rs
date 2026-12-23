@@ -164,7 +164,7 @@ fn resize_premultiplied(src: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     out
 }
 
-fn resize_frame(
+pub(crate) fn resize_frame(
     src: &RgbaImage,
     target_w: u32,
     target_h: u32,

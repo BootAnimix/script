@@ -1,10 +1,13 @@
-//! Turning frame folders, archives, and videos into editable projects.
+//! Turning frame folders, archives, videos, and Samsung animations into
+//! editable projects.
 //!
 //! Every importer fills a staging directory first and swaps it in at the end,
 //! so a failed import leaves nothing behind and a repeated import never mixes
 //! old frames with new ones.
 
-use crate::archive::{inspect_zip_file, safe_extract_zip, MAX_SINGLE_ENTRY_BYTES};
+mod samsung;
+
+use crate::archive::{extract_inner_animation, inspect_zip_file, safe_extract_zip, ArchiveContent};
 use crate::descriptor::{parse_descriptor_lenient, validate_part_name};
 use crate::error::CoreError;
 use crate::ffmpeg::{detect_ffmpeg, ffmpeg_command};
@@ -13,14 +16,15 @@ use crate::frames::{
 };
 use crate::magisk::validate_magisk_settings;
 use crate::manifest::{
-    FrameAssetRef, MagiskExportSettings, ProjectManifest, ProjectPart, TransformSettings,
-    CURRENT_SCHEMA_VERSION, MANIFEST_FILE_NAME,
+    FrameAssetRef, MagiskExportSettings, ProjectManifest, ProjectPart, SamsungExportSettings,
+    TransformSettings, CURRENT_SCHEMA_VERSION, MANIFEST_FILE_NAME,
 };
 use crate::model::{AnimationDescriptor, PartDeclaration, TrimRect};
+use crate::qmg::is_qmg_file_name;
 use crate::validator::{parse_trim_lines, MAX_DIMENSION, MAX_FPS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 const FONT_FILES: [&str; 2] = ["clock_font.png", "progress_font.png"];
@@ -40,7 +44,8 @@ pub enum ExistingProject {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImportOptions {
-    /// Frame rate. Defaults to 30, or to the archive's own rate.
+    /// Frame rate. Defaults to 30, to the archive's own rate, or for Samsung
+    /// animations to 12, which is what most of these phones play.
     pub fps: Option<u32>,
     /// Fit video frames into this size, with black bars where the shape differs.
     pub dimensions: Option<(u32, u32)>,
@@ -57,25 +62,54 @@ pub struct ImportOptions {
 pub enum SourceKind {
     /// Images, part folders, or an unpacked boot animation.
     Folder,
-    /// A `bootanimation.zip`, or a Magisk module that contains one.
+    /// A `bootanimation.zip`, or a module that contains one or `.qmg` files.
     Archive,
     Video,
+    /// A `.qmg` file, or a folder with the ones of a phone.
+    Samsung,
 }
 
 impl SourceKind {
     pub fn detect(source: &Path) -> Self {
-        let is_zip = source
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         if source.is_dir() {
-            Self::Folder
-        } else if is_zip {
-            Self::Archive
-        } else {
-            Self::Video
+            return if holds_samsung_animation(source) {
+                Self::Samsung
+            } else {
+                Self::Folder
+            };
+        }
+        let extension = source.extension().and_then(|e| e.to_str()).unwrap_or("");
+        match extension.to_ascii_lowercase().as_str() {
+            "zip" => Self::Archive,
+            "qmg" => Self::Samsung,
+            _ => Self::Video,
         }
     }
+}
+
+/// Whether `.qmg` files are the best that a folder has to offer. Images are
+/// better, because they have more colours.
+fn holds_samsung_animation(folder: &Path) -> bool {
+    let entries: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    entries
+        .iter()
+        .any(|entry| is_qmg_file_name(&entry.file_name().to_string_lossy()))
+        && !folder.join("desc.txt").is_file()
+        && !holds_images(folder)
+        && !entries.iter().any(|entry| holds_images(&entry.path()))
+}
+
+/// Whether there are images directly in this folder. `false` for files.
+fn holds_images(folder: &Path) -> bool {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.file_name().to_str().is_some_and(is_frame_file_name))
 }
 
 /// Whether importing into `dir` would replace an existing project.
@@ -115,6 +149,7 @@ pub fn import_to_project(
         SourceKind::Folder => stage_folder(source, &staging, options)?,
         SourceKind::Archive => stage_archive(source, &staging, options)?,
         SourceKind::Video => stage_video(source, &staging, options)?,
+        SourceKind::Samsung => samsung::stage_files(source, &staging, options)?,
     };
     manifest.name = project_dir
         .file_name()
@@ -375,6 +410,7 @@ fn new_manifest(
         parts,
         transforms: TransformSettings::default(),
         magisk: MagiskExportSettings::default(),
+        samsung: SamsungExportSettings::default(),
         source_archive: None,
         import_warnings: warnings,
     }
@@ -439,6 +475,7 @@ fn stage_folder(
             images += 1;
         } else if name.to_ascii_lowercase().ends_with(".gif")
             || name.to_ascii_lowercase().ends_with(".webp")
+            || is_qmg_file_name(&name)
         {
             unsupported.push(name);
         }
@@ -464,10 +501,7 @@ fn stage_folder(
         let mut used = HashSet::new();
         for dir in subdirs {
             let path = source.join(&dir);
-            let has_images = std::fs::read_dir(&path)?
-                .flatten()
-                .any(|e| e.file_name().to_str().is_some_and(is_frame_file_name));
-            if !has_images {
+            if !holds_images(&path) {
                 continue;
             }
             let name = safe_part_name(&dir, &mut used);
@@ -593,18 +627,22 @@ fn stage_archive(
 ) -> Result<ProjectManifest, CoreError> {
     let inspection = inspect_zip_file(archive_path)?;
     let mut warnings = Vec::new();
-    if !inspection.has_desc_txt {
-        let nested = inspection
-            .entries
-            .iter()
-            .find(|e| !e.is_dir && e.name.ends_with("/bootanimation.zip"));
-        let Some(nested) = nested else {
+    match inspection.content() {
+        ArchiveContent::BootAnimation => {}
+        ArchiveContent::Module(inner) => {
+            return stage_magisk_module(archive_path, inner, staging, options);
+        }
+        ArchiveContent::Samsung => {
+            let files = inspection.samsung_animations();
+            let names: Vec<String> = files.map(|e| e.name.clone()).collect();
+            return samsung::stage_module(archive_path, &names, staging, options);
+        }
+        ArchiveContent::Unknown => {
             return Err(CoreError::Pipeline(
                 "archive does not contain desc.txt at its root, so it is not a boot animation"
                     .to_string(),
             ));
-        };
-        return stage_magisk_module(archive_path, &nested.name, staging, options);
+        }
     }
 
     if !inspection.compressed_entries.is_empty() {
@@ -656,25 +694,8 @@ fn stage_magisk_module(
     staging: &Staging,
     options: &ImportOptions,
 ) -> Result<ProjectManifest, CoreError> {
-    let archive_error = |e: zip::result::ZipError| CoreError::Archive(e.to_string());
-    let mut module =
-        zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(module_path)?))
-            .map_err(archive_error)?;
-
     let inner_path = staging.root().join("inner.zip");
-    let limit = MAX_SINGLE_ENTRY_BYTES * 32;
-    let mut inner = module
-        .by_name(inner_name)
-        .map_err(archive_error)?
-        .take(limit);
-    std::io::copy(&mut inner, &mut std::fs::File::create(&inner_path)?)?;
-    if inner.limit() == 0 {
-        return Err(CoreError::Archive(format!(
-            "'{inner_name}' is too large to import"
-        )));
-    }
-    drop(inner);
-
+    extract_inner_animation(module_path, inner_name, &inner_path)?;
     if !inspect_zip_file(&inner_path)?.has_desc_txt {
         return Err(CoreError::Pipeline(format!(
             "'{inner_name}' does not contain desc.txt at its root"
@@ -683,10 +704,24 @@ fn stage_magisk_module(
     let mut manifest = stage_archive(&inner_path, staging, options)?;
     manifest.source_archive = Some(module_path.display().to_string());
 
-    let mut settings = MagiskExportSettings {
+    let settings = MagiskExportSettings {
         target_path: inner_name.to_string(),
         ..Default::default()
     };
+    let module = std::io::BufReader::new(std::fs::File::open(module_path)?);
+    let mut module = zip::ZipArchive::new(module).map_err(|e| CoreError::Archive(e.to_string()))?;
+    if let Some(settings) = read_module_settings(&mut module, settings) {
+        manifest.magisk = settings;
+    }
+    Ok(manifest)
+}
+
+/// Fill in the name, version and so on from the `module.prop` of a module.
+/// `None` if they could not be exported again.
+fn read_module_settings<R: Read + Seek>(
+    module: &mut zip::ZipArchive<R>,
+    mut settings: MagiskExportSettings,
+) -> Option<MagiskExportSettings> {
     if let Ok(entry) = module.by_name("module.prop") {
         let mut text = String::new();
         let _ = entry.take(64 * 1024).read_to_string(&mut text);
@@ -705,10 +740,9 @@ fn stage_magisk_module(
             }
         }
     }
-    if validate_magisk_settings(&settings).is_ok() {
-        manifest.magisk = settings;
-    }
-    Ok(manifest)
+    validate_magisk_settings(&settings)
+        .is_ok()
+        .then_some(settings)
 }
 
 /// Build the manifest for part directories already present in `assets`.

@@ -32,6 +32,21 @@ pub struct BuildReport {
     pub invariants_verified: bool,
 }
 
+/// Refuse a project that Android could not play.
+pub(crate) fn ensure_exportable(
+    manifest: &ProjectManifest,
+    project_dir: &Path,
+) -> Result<(), CoreError> {
+    let validation = validate_project(manifest, project_dir)?;
+    if validation.outcome == ValidationOutcome::Invalid {
+        return Err(CoreError::Pipeline(format!(
+            "project validation failed before build: {}",
+            blocking_messages(&validation)
+        )));
+    }
+    Ok(())
+}
+
 fn blocking_messages(report: &ValidationReport) -> String {
     report
         .diagnostics
@@ -51,13 +66,7 @@ pub fn build_project_to_archive(
     project_dir: &Path,
     dest_zip: &Path,
 ) -> Result<BuildReport, CoreError> {
-    let pre_validation = validate_project(manifest, project_dir)?;
-    if pre_validation.outcome == ValidationOutcome::Invalid {
-        return Err(CoreError::Pipeline(format!(
-            "project validation failed before build: {}",
-            blocking_messages(&pre_validation)
-        )));
-    }
+    ensure_exportable(manifest, project_dir)?;
 
     let transforms = &manifest.transforms;
     let mut effective_desc = manifest.descriptor.clone();

@@ -70,6 +70,30 @@ impl Default for MagiskExportSettings {
     }
 }
 
+/// How the animation is turned into the files that Samsung phones play.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SamsungExportSettings {
+    /// Frames per second. Phones play 12 unless something tells them otherwise.
+    pub fps: u32,
+    /// Mix the nearest colours where the format has none in between. Soft gradients
+    /// would show steps without it, but the files are smaller.
+    pub smooth_gradients: bool,
+    /// Part to play when the phone is switched off. `None` keeps the phone's own
+    /// animation.
+    pub shutdown_part: Option<String>,
+}
+
+impl Default for SamsungExportSettings {
+    fn default() -> Self {
+        Self {
+            fps: 12,
+            smooth_gradients: true,
+            shutdown_part: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectManifest {
     pub schema_version: u32,
@@ -80,6 +104,8 @@ pub struct ProjectManifest {
     pub transforms: TransformSettings,
     #[serde(default)]
     pub magisk: MagiskExportSettings,
+    #[serde(default)]
+    pub samsung: SamsungExportSettings,
     #[serde(default)]
     pub source_archive: Option<String>,
     #[serde(default)]
@@ -155,7 +181,8 @@ impl ProjectManifest {
         self.parts.iter_mut().find(|p| p.name == name)
     }
 
-    /// Guarantee exactly one `ProjectPart` per declared directory name.
+    /// Guarantee exactly one `ProjectPart` per declared directory name, and that
+    /// no setting refers to a part that is gone.
     pub fn normalize_parts(&mut self) {
         let mut seen = std::collections::HashSet::new();
         self.parts.retain(|p| seen.insert(p.name.clone()));
@@ -168,6 +195,11 @@ impl ProjectManifest {
                 });
             }
         }
+        self.samsung.shutdown_part = self
+            .samsung
+            .shutdown_part
+            .take()
+            .filter(|name| self.descriptor.parts.iter().any(|p| p.path == *name));
     }
 
     pub fn validate_schema_and_paths(&self) -> Result<(), CoreError> {
@@ -253,6 +285,7 @@ mod tests {
             }],
             transforms: TransformSettings::default(),
             magisk: MagiskExportSettings::default(),
+            samsung: SamsungExportSettings::default(),
             source_archive: None,
             import_warnings: vec![],
         };

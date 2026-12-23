@@ -230,7 +230,8 @@ impl EditableProjectSession {
 mod tests {
     use super::*;
     use crate::manifest::{
-        FrameAssetRef, MagiskExportSettings, ProjectPart, TransformSettings, CURRENT_SCHEMA_VERSION,
+        FrameAssetRef, MagiskExportSettings, ProjectPart, SamsungExportSettings, TransformSettings,
+        CURRENT_SCHEMA_VERSION,
     };
     use crate::model::AnimationDescriptor;
 
@@ -267,6 +268,7 @@ mod tests {
                 .to_vec(),
             transforms: TransformSettings::default(),
             magisk: MagiskExportSettings::default(),
+            samsung: SamsungExportSettings::default(),
             source_archive: None,
             import_warnings: vec![],
         }

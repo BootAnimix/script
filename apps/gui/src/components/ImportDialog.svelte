@@ -22,7 +22,8 @@
   let name = $state(source?.suggested_name ?? '');
   // svelte-ignore state_referenced_locally
   let parent = $state(source?.suggested_parent ?? '');
-  let fps = $state<number | null>(30);
+  // svelte-ignore state_referenced_locally
+  let fps = $state<number | null>(source?.source === 'samsung' ? 12 : 30);
   let size = $state('source');
   let from = $state<number | null>(null);
   let to = $state<number | null>(null);
@@ -151,6 +152,9 @@
           min={1}
           max={240}
           unit="frames per second"
+          hint={source.source === 'samsung'
+            ? 'The file does not say. Most Samsung phones play 12.'
+            : undefined}
           onchange={(value) => (fps = value)}
         />
       {/if}

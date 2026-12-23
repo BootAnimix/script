@@ -207,9 +207,10 @@ try {
   await shows('Repeat', repeat, 'redo');
   step('undo and redo from inside a field');
 
-  for (const kind of ['Magisk module', 'bootanimation.zip']) {
+  for (const kind of ['Magisk module', 'Samsung module', 'bootanimation.zip']) {
     await click('Export');
     await click(kind, `document.querySelector('dialog')`);
+    if (kind === 'Samsung module') await see("Left out: 'part2'");
     await click('Export', `document.querySelector('dialog footer')`);
     await see('Export finished');
     await click('Done');

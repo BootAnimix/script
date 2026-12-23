@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Samsung phones:** export a module with the `.qmg` files that they play instead of `bootanimation.zip`: the intro, the loop, and, if you like, a part for switching off. The export shows what the phone will play and lists everything that it cannot show. It is in the Studio's export dialog, `bootanimix export samsung`, and `:samsung` in the terminal workspace. We have not tried the result on a phone yet.
+- **Samsung phones:** import and edit `.qmg` files, folders that hold them, and modules that contain them.
+- The installer of a Samsung module finds the animation of the phone, also where a carrier has its own, and changes nothing on phones without one. It is written for Magisk, KernelSU, and APatch.
+- The export keeps to [Samsung's guidelines](docs/qmg-format.md#samsungs-guidelines): 12 frames per second unless you choose otherwise, a note if an animation has more than 99 frames (30 for switching off), and a warning in the installer if the screen has another size.
+- **CLI:** `export samsung --files-only` writes only the `.qmg` files, and `inspect`, `validate`, and `preview` accept them. `validate` finds damaged files (`BA-QMG-001`), frames that are too large for a phone (`BA-QMG-002`), and very long animations (`BA-QMG-003`).
+- `docs/qmg-format.md` describes the format and how we checked it.
+
+### Fixed
+- **CLI:** `inspect` and `validate` look at the animation inside a Magisk module. Before, every module was reported as invalid because it has no `desc.txt` of its own.
+
 ## [4.0.1] - 2026-12-16
 
 ### Added

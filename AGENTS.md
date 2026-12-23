@@ -6,7 +6,7 @@ Guidance for people and coding agents working on BootAnimix, a suite for making 
 
 | Path | What it is |
 | :--- | :--- |
-| `crates/core` | All domain logic: `desc.txt`, archives, import, validation, playback, export |
+| `crates/core` | All domain logic: `desc.txt`, archives, import, validation, playback, export, Samsung's `.qmg` files |
 | `crates/cli` | `bootanimix`, argument parsing and output only |
 | `crates/tui` | `bootanimix-tui`: `app.rs` holds state and commands, `ui.rs` draws |
 | `crates/gui` | `Studio`, the desktop session without any Tauri types, so it is testable |
@@ -59,9 +59,19 @@ Checked against AOSP `BootAnimation.cpp`, which wins over its `FORMAT.md`:
 - Only the first interrupted `f` part fades. Holds are cut short once boot is finished.
 - Clock and progress fonts fall back to built-in ones, so a missing font is only worth an info message.
 
+## Facts about Samsung phones
+
+- They ignore `bootanimation.zip` and play `bootsamsung.qmg` once, `bootsamsungloop.qmg` until boot finishes, and `shutdown.qmg` at power-off. Nothing plays after the loop. `docs/qmg-format.md` has the format and the sources.
+- The speed belongs to the phone, not to the file: 12 frames per second, or the property `boot.fps`. That is why the export picks frames anew.
+- Samsung's guidelines (12 frames per second, at most 99 frames, 30 for switching off) are notes and not errors, because Samsung's own files exceed them. A frame larger than its bare pixels is an error, because Samsung's decoder is said to refuse it.
+- Nobody has tried our files on a phone. Do not claim otherwise. The writer only uses what Samsung's own files use (version 11, edge blocks in full), so do not make it cleverer without a real file that does the same.
+- `INSTALL_SCRIPT` and `BOOT_SCRIPT` in `samsung.rs` run as root on people's phones. Keep them POSIX, never change a file outside of `MODPATH`, write removals as `"${MODPATH:?}/…"`, and add a made-up phone to `the_installer_finds_the_animation_of_the_phone` for every new case.
+- Never commit Samsung's files, not even as fixtures.
+
 ## Data model traps
 
 - `descriptor.parts` and `manifest.parts` are **not index-aligned**. `$SYSTEM` has no assets, and two declarations may share a directory. Look assets up by name with `manifest.part(name)` or `studio.assetsOf(name)`.
+- Part names are also stored in `dynamic_colors.part_path` and `samsung.shutdown_part`. Renaming a part has to change them, too.
 - The manifest is versioned (`schema_version`). New fields need `#[serde(default)]` so that old projects still open. Deserialization must accept every project ever written.
 - Diagnostic codes (`BA-…`) are public, because scripts match on them. Add new ones; never reuse or renumber.
 

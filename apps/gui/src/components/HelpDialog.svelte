@@ -78,9 +78,9 @@
       </p>
       <h2>Before you install</h2>
       <p>
-        Replacing the animation needs a rooted phone or a custom ROM. A Magisk module is the safest
-        way, because you can switch it off again. Samsung phones use a different format and ignore
-        bootanimation.zip.
+        Replacing the animation needs a rooted phone or a custom ROM. A module is the safest way,
+        because you can switch it off again. Samsung phones ignore bootanimation.zip and use a
+        format of their own, so pick “Samsung module” for them when you export.
       </p>
     </div>
   {:else}

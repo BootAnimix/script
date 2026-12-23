@@ -7,7 +7,10 @@ import type {
   ImportOptions,
   PreviewOptions,
   ProjectManifest,
+  SamsungExportSettings,
+  SamsungPlan,
   SourceInfo,
+  TransformSettings,
   WorkspaceSnapshot,
 } from './types';
 
@@ -44,6 +47,10 @@ export const bridge = {
   readFrame: (relativePath: string): Promise<ArrayBuffer> =>
     invoke('studio_read_frame', { relativePath }),
   suggestOutput: (kind: ExportKind): Promise<string> => invoke('studio_suggest_output', { kind }),
+  planSamsung: (
+    samsung: SamsungExportSettings,
+    transforms: TransformSettings,
+  ): Promise<SamsungPlan> => invoke('studio_plan_samsung', { samsung, transforms }),
   export: (kind: ExportKind, output: string): Promise<ExportResult> =>
     invoke('studio_export', { kind, output }),
   ffmpeg: (): Promise<FfmpegInfo> => invoke('studio_ffmpeg'),

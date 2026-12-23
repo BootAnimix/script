@@ -2,11 +2,11 @@
 
 use bootanimix_core::{
     build_playback_schedule, build_project_to_archive, create_sample_project, detect_ffmpeg,
-    export_magisk_module, export_preview_video_with_ffmpeg, holds_project, import_to_project,
-    render_frame, scale_to, validate_project_cached, CoreError, EditableProjectSession,
-    ExistingProject, ImportOptions, PlaybackMode, PlaybackSchedule, ProjectManifest, RepeatCount,
-    RgbColor, RgbaImage, ScheduleOptions, ValidationCache, ValidationOutcome, ValidationReport,
-    MANIFEST_FILE_NAME,
+    export_magisk_module, export_preview_video_with_ffmpeg, export_samsung_module, holds_project,
+    import_to_project, render_frame, scale_to, validate_project_cached, CoreError,
+    EditableProjectSession, ExistingProject, ImportOptions, PlaybackMode, PlaybackSchedule,
+    ProjectManifest, RepeatCount, RgbColor, RgbaImage, ScheduleOptions, ValidationCache,
+    ValidationOutcome, ValidationReport, MANIFEST_FILE_NAME,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::{Path, PathBuf};
@@ -56,11 +56,16 @@ const fn cmd(name: &'static str, args: &'static str, help: &'static str) -> Comm
 /// Every command, in help order.
 pub const COMMANDS: &[CommandInfo] = &[
     cmd("open", "<project>", "Open a project folder"),
-    cmd("import", "<source> <project>", "Import frames, .zip, video"),
+    cmd(
+        "import",
+        "<source> <project>",
+        "Import frames, .zip, .qmg, video",
+    ),
     cmd("sample", "<project>", "Create a sample project"),
     cmd("save", "", "Save the project"),
     cmd("build", "<out.zip>", "Build bootanimation.zip"),
     cmd("magisk", "<out.zip>", "Export a Magisk module"),
+    cmd("samsung", "<out.zip>", "Export a module for Samsung phones"),
     cmd("video", "<out.mp4>", "Render a preview video (FFmpeg)"),
     cmd("size", "<WxH>", "Set the animation size"),
     cmd("fps", "<n>", "Set the frame rate"),
@@ -602,7 +607,7 @@ impl TuiApp {
                 self.create_project(Some(PathBuf::from(source)), target, &command, confirmed)
             }
             ("sample", [target]) => self.create_project(None, target, &command, confirmed),
-            ("build" | "magisk" | "video", [_, ..]) => {
+            ("build" | "magisk" | "samsung" | "video", [_, ..]) => {
                 let (manifest, dir) = self.open_files()?;
                 let output = PathBuf::from(args.join(" "));
                 if output.exists() && !confirmed {
@@ -781,7 +786,7 @@ impl TuiApp {
     ) {
         let label = match kind {
             "build" => "Building",
-            "magisk" => "Exporting the module",
+            "magisk" | "samsung" => "Exporting the module",
             _ => "Rendering the video",
         };
         self.run_in_background(label, move || {
@@ -796,6 +801,11 @@ impl TuiApp {
                 "magisk" => {
                     let report = export_magisk_module(&manifest, &dir, &output)?;
                     format!("Exported module {}.", report.module_zip_path)
+                }
+                "samsung" => {
+                    let report = export_samsung_module(&manifest, &dir, &output)?;
+                    let notes: String = report.plan.notes.iter().map(|n| format!(" {n}")).collect();
+                    format!("Exported module {}.{notes}", report.module_zip_path)
                 }
                 _ => {
                     let options = preview_options();
@@ -973,6 +983,18 @@ mod tests {
         press(&mut app, KeyCode::Char('y'));
         wait(&mut app);
         assert_eq!(app.status.0, StatusKind::Success);
+    }
+
+    #[test]
+    fn a_samsung_export_says_what_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sample_app(dir.path());
+        let zip = dir.path().join("samsung.zip");
+        command(&mut app, &format!("samsung {}", zip.display()));
+        wait(&mut app);
+        assert_eq!(app.status.0, StatusKind::Success, "{}", app.status.1);
+        assert!(app.status.1.contains("Left out: 'part2'"));
+        assert!(zip.is_file());
     }
 
     #[test]
